@@ -1,0 +1,909 @@
+import * as THREE from "three";
+import { SoundEngine } from "./audio";
+import { HudManager } from "./hud";
+import { InputManager } from "./input";
+import { SmileyEntity } from "./smiley";
+import { createProceduralTextures, ProceduralTextures } from "./textures";
+import {
+  GameStats,
+  HidingSpot,
+  QualityLevel,
+  WEAPONS,
+  WeaponId,
+} from "./types";
+import { buildWorld, BuiltWorld } from "./world";
+
+interface ThrownDumbbell {
+  mesh: THREE.Group;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  landed: boolean;
+  life: number;
+}
+
+export class SmileyGame {
+  private canvas: HTMLCanvasElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private playerLight: THREE.PointLight;
+  private weaponGroup: THREE.Group;
+
+  private textures: ProceduralTextures;
+  private world: BuiltWorld;
+  private smiley: SmileyEntity;
+  private input: InputManager;
+  private audio: SoundEngine;
+  private hud: HudManager;
+
+  private quality: QualityLevel;
+  private mode: "title" | "playing" | "paused" | "falling" | "ended" = "title";
+  private clock = new THREE.Clock();
+  private totalTime = 0;
+  private elapsedRun = 0;
+
+  // Player state
+  private playerPos = new THREE.Vector3(-16.5, 1.45, 15.5);
+  private yaw = -Math.PI * 0.35;
+  private pitch = 0;
+  private hp = 100;
+  private stamina = 100;
+  private bobPhase = 0;
+
+  // Inventory & combat
+  private ownedWeapons: WeaponId[] = [];
+  private equippedWeapon: WeaponId | null = null;
+  private attackCooldown = 0;
+  private swingAnim = 0;
+  private thrownDumbbell: ThrownDumbbell | null = null;
+
+  // Stealth & ambush states
+  private activeHidingSpot: HidingSpot | null = null;
+  private spottedAmbushTimer = 0;
+  private lastSmileyCanSee = false;
+
+  // "Don't Open Your Eyes" event
+  private eyesEventCooldown = 26;
+  private eyesEventPhase: "idle" | "warning" | "hold" = "idle";
+  private eyesEventTimer = 0;
+
+  // Lethal fall state
+  private fallTimer = 0;
+
+  // Stats
+  private barriersPushed = 0;
+  private smileyHits = 0;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    const isMobile =
+      window.matchMedia?.("(pointer: coarse)").matches ||
+      "ontouchstart" in window ||
+      navigator.maxTouchPoints > 0;
+    this.quality = isMobile ? "low" : "medium";
+
+    try {
+      this.renderer = new THREE.WebGLRenderer({
+        canvas,
+        antialias: !isMobile,
+        powerPreference: isMobile ? "low-power" : "high-performance",
+      });
+    } catch {
+      document.getElementById("webgl-error")?.classList.remove("hidden");
+      throw new Error("WebGL unavailable");
+    }
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x050508);
+    this.scene.fog = new THREE.FogExp2(0x050508, 0.068);
+
+    this.camera = new THREE.PerspectiveCamera(
+      72,
+      window.innerWidth / window.innerHeight,
+      0.08,
+      55
+    );
+    this.scene.add(this.camera);
+
+    // Ambient + Player Flashlight/Lantern
+    const hemi = new THREE.HemisphereLight(0x8899bb, 0x1a1518, 0.45);
+    this.scene.add(hemi);
+
+    this.playerLight = new THREE.PointLight(0xfff0d4, 1.55, 11.5, 1.4);
+    this.playerLight.position.set(0, -0.1, 0);
+    this.camera.add(this.playerLight);
+
+    // First-person weapon viewmodel
+    this.weaponGroup = new THREE.Group();
+    this.weaponGroup.position.set(0.36, -0.32, -0.58);
+    this.camera.add(this.weaponGroup);
+
+    this.textures = createProceduralTextures();
+    this.world = buildWorld(this.scene, this.textures);
+    this.smiley = new SmileyEntity(this.scene, this.textures.smileyFace);
+    this.input = new InputManager(canvas);
+    this.audio = new SoundEngine();
+    this.hud = new HudManager(this.textures.smileyDataUrl);
+
+    this.hud.onSelectWeapon = (id) => this.equipWeapon(id);
+
+    this.applyQuality(this.quality);
+    this.bindUi();
+    this.onResize();
+    window.addEventListener("resize", () => this.onResize());
+
+    this.resetRun();
+    this.hud.showTitle();
+    this.loop();
+  }
+
+  private bindUi(): void {
+    document.getElementById("btn-start")?.addEventListener("click", () => {
+      this.audio.unlock();
+      this.startRun();
+    });
+
+    document.getElementById("btn-resume")?.addEventListener("click", () => {
+      this.setPaused(false);
+    });
+
+    document.getElementById("btn-restart-pause")?.addEventListener("click", () => {
+      this.resetRun();
+      this.startRun();
+    });
+
+    document.getElementById("btn-restart")?.addEventListener("click", () => {
+      this.resetRun();
+      this.startRun();
+    });
+
+    document.getElementById("btn-pause")?.addEventListener("click", () => {
+      if (this.mode === "playing") this.setPaused(true);
+      else if (this.mode === "paused") this.setPaused(false);
+    });
+
+    document.getElementById("btn-mute")?.addEventListener("click", () => {
+      const muted = this.audio.toggleMute();
+      const btn = document.getElementById("btn-mute");
+      if (btn) btn.textContent = muted ? "MUTED" : "SFX";
+    });
+
+    document.getElementById("btn-touch-toggle")?.addEventListener("click", () => {
+      this.input.toggleTouch();
+    });
+
+    document.querySelectorAll<HTMLButtonElement>(".q-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const q = btn.dataset.q as QualityLevel;
+        if (q) this.applyQuality(q);
+      });
+    });
+
+    const sens = document.getElementById("sens-slider") as HTMLInputElement | null;
+    sens?.addEventListener("input", () => {
+      this.input.sensitivity = parseFloat(sens.value) || 1.0;
+    });
+  }
+
+  private applyQuality(q: QualityLevel): void {
+    this.quality = q;
+    const dpr = window.devicePixelRatio || 1;
+    const cap = q === "low" ? 1.0 : q === "medium" ? 1.25 : 1.5;
+    this.renderer.setPixelRatio(Math.min(dpr, cap));
+    this.world.applyQuality(q);
+    this.hud.setQualityButtons(q);
+  }
+
+  private onResize(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h, false);
+  }
+
+  private resetRun(): void {
+    this.elapsedRun = 0;
+    this.hp = 100;
+    this.stamina = 100;
+    this.playerPos.set(-16.5, 1.45, 15.5);
+    this.yaw = -Math.PI * 0.35;
+    this.pitch = 0;
+    this.ownedWeapons = [];
+    this.equippedWeapon = null;
+    this.attackCooldown = 0;
+    this.swingAnim = 0;
+    this.activeHidingSpot = null;
+    this.spottedAmbushTimer = 0;
+    this.eyesEventCooldown = 25;
+    this.eyesEventPhase = "idle";
+    this.eyesEventTimer = 0;
+    this.fallTimer = 0;
+    this.barriersPushed = 0;
+    this.smileyHits = 0;
+
+    if (this.thrownDumbbell) {
+      this.scene.remove(this.thrownDumbbell.mesh);
+      this.thrownDumbbell = null;
+    }
+
+    for (const c of this.world.clues) {
+      c.collected = false;
+      c.mesh.visible = true;
+    }
+    for (const w of this.world.weapons) {
+      w.collected = false;
+      w.mesh.visible = true;
+    }
+    this.world.mimic.active = true;
+    this.world.mimic.exposed = false;
+    this.world.mimic.talked = false;
+    this.world.mimic.mesh.visible = true;
+
+    this.world.barriers.forEach((b, idx) => {
+      const upright = idx < 3;
+      b.state = upright ? "upright" : "inactive";
+      b.mesh.visible = upright;
+      b.mesh.rotation.set(0, 0, 0);
+      b.mesh.position.set(b.x, 0, b.z);
+      const hasCol = this.world.colliders.includes(b.collider);
+      if (upright && !hasCol) this.world.colliders.push(b.collider);
+      if (!upright && hasCol) {
+        this.world.colliders.splice(this.world.colliders.indexOf(b.collider), 1);
+      }
+    });
+
+    this.smiley.reset();
+    this.rebuildWeaponModel();
+    this.hud.renderClues(0, this.world.clues.length);
+    this.hud.renderWeapons([], null);
+    this.hud.setHiding(false);
+    this.hud.setEyesClosed(false);
+    this.hud.setWhisper(null);
+    this.hud.setPrompt(null);
+  }
+
+  private startRun(): void {
+    this.mode = "playing";
+    this.input.active = true;
+    this.input.syncTouchVisibility();
+    this.hud.showPlaying();
+    this.input.requestPointerLock();
+    this.hud.toast("Find 4 Clues to stabilize the north Hallway Rift—or fight Smiley.");
+  }
+
+  private setPaused(paused: boolean): void {
+    if (this.mode !== "playing" && this.mode !== "paused") return;
+    this.mode = paused ? "paused" : "playing";
+    this.input.active = !paused;
+    this.input.syncTouchVisibility();
+    this.hud.showPause(paused);
+    if (paused) this.input.exitPointerLock();
+    else this.input.requestPointerLock();
+  }
+
+  private endRun(ending: GameStats["ending"]): void {
+    this.mode = "ended";
+    this.input.active = false;
+    this.input.syncTouchVisibility();
+    this.input.exitPointerLock();
+    const cluesFound = this.world.clues.filter((c) => c.collected).length;
+    this.hud.showEnding({
+      elapsedSec: this.elapsedRun,
+      cluesFound,
+      weaponsFound: this.ownedWeapons.length,
+      barriersPushed: this.barriersPushed,
+      smileyHits: this.smileyHits,
+      ending,
+    });
+  }
+
+  private equipWeapon(id: WeaponId): void {
+    if (!this.ownedWeapons.includes(id)) return;
+    this.equippedWeapon = id;
+    this.hud.renderWeapons(this.ownedWeapons, this.equippedWeapon);
+    this.rebuildWeaponModel();
+
+    if (id === "lantern") {
+      this.playerLight.color.setHex(0xffe599);
+      this.playerLight.intensity = 2.4;
+      this.playerLight.distance = 17.5;
+    } else {
+      this.playerLight.color.setHex(0xfff0d4);
+      this.playerLight.intensity = 1.55;
+      this.playerLight.distance = 11.5;
+    }
+  }
+
+  private rebuildWeaponModel(): void {
+    while (this.weaponGroup.children.length > 0) {
+      this.weaponGroup.remove(this.weaponGroup.children[0]);
+    }
+    if (!this.equippedWeapon) return;
+
+    const metal = new THREE.MeshLambertMaterial({ color: 0x8b95a5 });
+    if (this.equippedWeapon === "dumbbell") {
+      if (this.thrownDumbbell) return;
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.3, 6), metal);
+      bar.rotation.z = Math.PI / 2;
+      const w1 = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.085, 0.085, 0.08, 8),
+        new THREE.MeshLambertMaterial({ color: 0x2a3342 })
+      );
+      w1.rotation.z = Math.PI / 2;
+      w1.position.x = -0.14;
+      const w2 = w1.clone();
+      w2.position.x = 0.14;
+      this.weaponGroup.add(bar, w1, w2);
+    } else if (this.equippedWeapon === "lantern") {
+      const body = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.09, 0.1, 0.24, 8),
+        new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      );
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.1, 8), metal);
+      cap.position.y = 0.16;
+      this.weaponGroup.add(body, cap);
+    } else if (this.equippedWeapon === "wrench") {
+      const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.55), metal);
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.06, 0.12), metal);
+      head.position.z = -0.28;
+      this.weaponGroup.add(shaft, head);
+    } else if (this.equippedWeapon === "ironbar") {
+      const bar = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.03, 0.03, 0.72, 6),
+        new THREE.MeshLambertMaterial({ color: 0x60a5fa })
+      );
+      bar.rotation.x = Math.PI / 2.6;
+      this.weaponGroup.add(bar);
+    }
+  }
+
+  private damagePlayer(amount: number, cause: "caught" | "ambush" | "eyes"): void {
+    this.hp = Math.max(0, this.hp - amount);
+    this.hud.flashDamage();
+    this.audio.playThud(true);
+    if (this.hp <= 0) {
+      this.endRun(cause);
+    }
+  }
+
+  private exposeMimic(): void {
+    if (!this.world.mimic.active || this.world.mimic.exposed) return;
+    this.world.mimic.exposed = true;
+    this.world.mimic.active = false;
+    this.world.mimic.mesh.visible = false;
+    this.smiley.pos.set(this.world.mimic.x, 0, this.world.mimic.z);
+    this.smiley.takeDamage(20, 1.8, this.playerPos);
+    this.smileyHits++;
+    this.audio.playAmbushScreech();
+    this.hud.toast("The 'little brother' splits into SMILEY! He's staggered—RUN!", true);
+  }
+
+  private performAttack(): void {
+    if (!this.equippedWeapon || this.attackCooldown > 0 || this.activeHidingSpot) return;
+    const def = WEAPONS[this.equippedWeapon];
+
+    if (def.throwable) {
+      if (this.thrownDumbbell) {
+        this.hud.toast("Pick up your thrown dumbbell or wait for it to return.");
+        return;
+      }
+      this.attackCooldown = def.cooldown;
+      this.audio.playThrow();
+
+      const g = new THREE.Group();
+      const metal = new THREE.MeshLambertMaterial({ color: 0x475569 });
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.4, 6), metal);
+      bar.rotation.z = Math.PI / 2;
+      const w1 = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.1, 8), metal);
+      w1.rotation.z = Math.PI / 2;
+      w1.position.x = -0.17;
+      const w2 = w1.clone();
+      w2.position.x = 0.17;
+      g.add(bar, w1, w2);
+
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+      const startPos = this.playerPos.clone().addScaledVector(forward, 0.65);
+      startPos.y -= 0.1;
+      g.position.copy(startPos);
+      this.scene.add(g);
+
+      const vel = forward.multiplyScalar(14.5);
+      vel.y += 2.6;
+
+      this.thrownDumbbell = {
+        mesh: g,
+        pos: startPos,
+        vel,
+        landed: false,
+        life: 6.5,
+      };
+      this.rebuildWeaponModel();
+      return;
+    }
+
+    this.attackCooldown = def.cooldown;
+    this.swingAnim = 1.0;
+    this.audio.playThrow();
+
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    forward.y = 0;
+    forward.normalize();
+
+    if (this.world.mimic.active) {
+      const md = Math.hypot(this.world.mimic.x - this.playerPos.x, this.world.mimic.z - this.playerPos.z);
+      if (md <= def.range) {
+        this.exposeMimic();
+        return;
+      }
+    }
+
+    const sdx = this.smiley.pos.x - this.playerPos.x;
+    const sdz = this.smiley.pos.z - this.playerPos.z;
+    const sd = Math.hypot(sdx, sdz);
+    const dot = sd > 0.001 ? (sdx / sd) * forward.x + (sdz / sd) * forward.z : 1;
+
+    if (sd <= def.range && (dot > 0.35 || def.lightBoost)) {
+      this.smileyHits++;
+      this.audio.playThud(true);
+      const defeated = this.smiley.takeDamage(def.damage, def.stagger, this.playerPos);
+      this.hud.toast(
+        def.lightBoost
+          ? `Salt-flame seared Smiley! (-${def.damage} HP)`
+          : `Struck Smiley with ${def.name}! (-${def.damage} HP)`
+      );
+      if (defeated) {
+        this.endRun("confrontation");
+      }
+    }
+  }
+
+  private updateThrownDumbbell(dt: number): void {
+    const td = this.thrownDumbbell;
+    if (!td) return;
+
+    td.life -= dt;
+    if (!td.landed) {
+      td.vel.y -= 18 * dt;
+      td.pos.addScaledVector(td.vel, dt);
+      td.mesh.rotation.x += dt * 11;
+      td.mesh.rotation.z += dt * 7;
+
+      if (this.world.mimic.active) {
+        const md = Math.hypot(td.pos.x - this.world.mimic.x, td.pos.z - this.world.mimic.z);
+        if (md < 0.95) {
+          this.exposeMimic();
+          td.vel.multiplyScalar(-0.2);
+          td.landed = true;
+          td.pos.y = 0.16;
+        }
+      }
+
+      if (this.smiley.state !== "defeated") {
+        const sd = Math.hypot(td.pos.x - this.smiley.pos.x, td.pos.z - this.smiley.pos.z);
+        if (sd < 0.95 && td.pos.y < 2.8) {
+          this.smileyHits++;
+          this.audio.playThud(true);
+          const def = WEAPONS.dumbbell;
+          const defeated = this.smiley.takeDamage(def.damage, def.stagger, this.playerPos);
+          this.hud.toast(`Direct hit! Iron Dumbbell staggered Smiley! (-${def.damage} HP)`);
+          td.vel.multiplyScalar(-0.2);
+          td.landed = true;
+          td.pos.y = 0.16;
+          if (defeated) this.endRun("confrontation");
+        }
+      }
+
+      for (const c of this.world.colliders) {
+        if (td.pos.x > c.minX && td.pos.x < c.maxX && td.pos.z > c.minZ && td.pos.z < c.maxZ) {
+          td.vel.x *= -0.35;
+          td.vel.z *= -0.35;
+          this.audio.playThud(false);
+          break;
+        }
+      }
+
+      if (td.pos.y <= 0.16) {
+        td.pos.y = 0.16;
+        td.landed = true;
+        this.audio.playThud(false);
+      }
+      td.mesh.position.copy(td.pos);
+    }
+
+    const distToPlayer = Math.hypot(td.pos.x - this.playerPos.x, td.pos.z - this.playerPos.z);
+    if ((td.landed && distToPlayer < 1.35) || td.life <= 0) {
+      this.scene.remove(td.mesh);
+      this.thrownDumbbell = null;
+      this.rebuildWeaponModel();
+      if (td.life > 0) this.hud.toast("Picked up Iron Dumbbell.");
+    }
+  }
+
+  private resolvePlayerMove(dx: number, dz: number): void {
+    const r = 0.36;
+    const blocked = (x: number, z: number) => {
+      for (const c of this.world.colliders) {
+        if (x + r > c.minX && x - r < c.maxX && z + r > c.minZ && z - r < c.maxZ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const nextX = this.playerPos.x + dx;
+    if (!blocked(nextX, this.playerPos.z)) this.playerPos.x = nextX;
+    const nextZ = this.playerPos.z + dz;
+    if (!blocked(this.playerPos.x, nextZ)) this.playerPos.z = nextZ;
+  }
+
+  private updateEyesEvent(dt: number, closeEyesHeld: boolean, moving: boolean, smileyDist: number): void {
+    if (this.activeHidingSpot || this.smiley.state === "defeated") {
+      if (this.eyesEventPhase !== "idle") {
+        this.eyesEventPhase = "idle";
+        this.hud.setWhisper(null);
+      }
+      return;
+    }
+
+    if (this.eyesEventPhase === "idle") {
+      if (smileyDist < 18) {
+        this.eyesEventCooldown -= dt;
+        if (this.eyesEventCooldown <= 0) {
+          this.eyesEventPhase = "warning";
+          this.eyesEventTimer = 2.8;
+          this.audio.playWhisperSting();
+          this.hud.setWhisper('"Open your eyes... Open your eyes..."  [HOLD C / LT / EYES]');
+        }
+      }
+    } else if (this.eyesEventPhase === "warning") {
+      this.eyesEventTimer -= dt;
+      if (closeEyesHeld && !moving) {
+        this.eyesEventPhase = "hold";
+        this.eyesEventTimer = 3.0;
+        this.hud.setWhisper(null);
+      } else if (this.eyesEventTimer <= 0) {
+        this.eyesEventPhase = "idle";
+        this.eyesEventCooldown = 28;
+        this.hud.setWhisper(null);
+        this.audio.playAmbushScreech();
+        this.hud.triggerAmbushOverlay("YOU OPENED YOUR EYES!", 950);
+        this.damagePlayer(55, "eyes");
+      }
+    } else if (this.eyesEventPhase === "hold") {
+      if (!closeEyesHeld || moving) {
+        this.eyesEventPhase = "idle";
+        this.eyesEventCooldown = 26;
+        this.audio.playAmbushScreech();
+        this.hud.triggerAmbushOverlay("DON'T MOVE OR LOOK!", 950);
+        this.damagePlayer(55, "eyes");
+        return;
+      }
+      this.eyesEventTimer -= dt;
+      this.hud.setEyesClosed(true, `Hold still... ${Math.max(0, this.eyesEventTimer).toFixed(1)}s`);
+      if (this.eyesEventTimer <= 0) {
+        this.eyesEventPhase = "idle";
+        this.eyesEventCooldown = 34;
+        this.hud.toast("The whispering fades... Smiley moved on.");
+      }
+    }
+  }
+
+  private updateClinicArm(dt: number): void {
+    const trap = this.world.clinicArm;
+    if (trap.cooldown > 0) trap.cooldown -= dt;
+
+    if (trap.lungeTimer > 0) {
+      trap.lungeTimer -= dt;
+      trap.armMesh.visible = true;
+      trap.armMesh.position.z = 17.6 - Math.sin((1 - trap.lungeTimer / 0.55) * Math.PI) * 1.6;
+      if (trap.lungeTimer <= 0) trap.armMesh.visible = false;
+      return;
+    }
+
+    const d = Math.hypot(this.playerPos.x - trap.x, this.playerPos.z - trap.z);
+    if (d < 2.6 && trap.cooldown <= 0) {
+      trap.lingerTime += dt;
+      if (trap.lingerTime > 1.7) {
+        trap.lingerTime = 0;
+        trap.cooldown = 6.0;
+        trap.lungeTimer = 0.55;
+        this.audio.playAmbushScreech();
+        this.hud.toast("A long furry arm lunged from the dark Clinic doorway!", true);
+        this.damagePlayer(28, "caught");
+      }
+    } else {
+      trap.lingerTime = Math.max(0, trap.lingerTime - dt * 1.5);
+    }
+  }
+
+  private stepPlaying(dt: number): void {
+    this.elapsedRun += dt;
+    const inp = this.input.poll(dt);
+
+    if (inp.pausePressed) {
+      this.setPaused(true);
+      return;
+    }
+    if (inp.mutePressed) {
+      const muted = this.audio.toggleMute();
+      const btn = document.getElementById("btn-mute");
+      if (btn) btn.textContent = muted ? "MUTED" : "SFX";
+    }
+
+    const order: WeaponId[] = ["dumbbell", "lantern", "wrench", "ironbar"];
+    if (inp.weaponSlotPressed !== null) {
+      const id = order[inp.weaponSlotPressed - 1];
+      if (id && this.ownedWeapons.includes(id)) this.equipWeapon(id);
+    } else if (inp.weaponCyclePressed !== 0 && this.ownedWeapons.length > 0) {
+      const curIdx = this.equippedWeapon ? this.ownedWeapons.indexOf(this.equippedWeapon) : 0;
+      const nextIdx = (curIdx + inp.weaponCyclePressed + this.ownedWeapons.length) % this.ownedWeapons.length;
+      this.equipWeapon(this.ownedWeapons[nextIdx]);
+    }
+
+    this.yaw -= inp.lookX;
+    this.pitch = Math.max(-1.25, Math.min(1.25, this.pitch - inp.lookY));
+
+    if (this.eyesEventPhase !== "hold") {
+      this.hud.setEyesClosed(inp.closeEyes, "Don't move. Wait for him to pass.");
+    }
+
+    if (this.activeHidingSpot && this.spottedAmbushTimer > 0) {
+      this.spottedAmbushTimer -= dt;
+      if (this.spottedAmbushTimer <= 0) {
+        this.audio.playAmbushScreech();
+        this.hud.triggerAmbushOverlay("HE SAW YOU HIDE!", 1100);
+        const spot = this.activeHidingSpot;
+        this.activeHidingSpot = null;
+        this.hud.setHiding(false);
+        this.playerPos.copy(spot.exitPos);
+        this.smiley.pos.set(spot.exitPos.x + 1.1, 0, spot.exitPos.z);
+        this.damagePlayer(65, "ambush");
+        if (this.mode !== "playing") return;
+      }
+    }
+
+    let moving = false;
+    let sprinting = false;
+    if (!this.activeHidingSpot) {
+      const moveMag = Math.hypot(inp.moveX, inp.moveZ);
+      moving = moveMag > 0.08;
+      if (moving && inp.sprint && this.stamina > 5 && !inp.closeEyes) {
+        sprinting = true;
+        this.stamina = Math.max(0, this.stamina - 28 * dt);
+      } else {
+        this.stamina = Math.min(100, this.stamina + 18 * dt);
+      }
+
+      const speed = inp.closeEyes ? 1.4 : sprinting ? 5.6 : 3.4;
+      if (moving) {
+        const forwardX = -Math.sin(this.yaw);
+        const forwardZ = -Math.cos(this.yaw);
+        const rightX = Math.cos(this.yaw);
+        const rightZ = -Math.sin(this.yaw);
+        const dx = (forwardX * inp.moveZ + rightX * inp.moveX) * speed * dt;
+        const dz = (forwardZ * inp.moveZ + rightZ * inp.moveX) * speed * dt;
+        this.resolvePlayerMove(dx, dz);
+        this.bobPhase += dt * (sprinting ? 13 : 8.5);
+      }
+    }
+
+    if (!this.activeHidingSpot) {
+      for (const hole of this.world.holes) {
+        const d = Math.hypot(this.playerPos.x - hole.x, this.playerPos.z - hole.z);
+        if (d < hole.radius) {
+          this.mode = "falling";
+          this.fallTimer = 1.15;
+          this.audio.playFallWhoosh();
+          this.hud.toast(`You slipped into the ${hole.name}!`, true);
+          return;
+        }
+      }
+    }
+
+    if (this.world.mimic.active) {
+      const md = Math.hypot(this.playerPos.x - this.world.mimic.x, this.playerPos.z - this.world.mimic.z);
+      if (md < 5.5 && !this.world.mimic.talked) {
+        this.world.mimic.talked = true;
+        this.hud.toast('"I\'m your little brother." ...Wait. Something is wrong with his smile.');
+      }
+      if (md < 1.35) {
+        this.exposeMimic();
+      }
+    }
+
+    let prompt: string | null = null;
+    let interactAction: (() => void) | null = null;
+
+    if (this.activeHidingSpot) {
+      prompt = `[E] Exit ${this.activeHidingSpot.label}`;
+      interactAction = () => {
+        if (!this.activeHidingSpot) return;
+        this.playerPos.copy(this.activeHidingSpot.exitPos);
+        this.activeHidingSpot = null;
+        this.spottedAmbushTimer = 0;
+        this.hud.setHiding(false);
+      };
+    } else {
+      for (const c of this.world.clues) {
+        if (!c.collected && Math.hypot(this.playerPos.x - c.x, this.playerPos.z - c.z) < 2.1) {
+          prompt = `[E] Pick up Clue: ${c.name}`;
+          interactAction = () => {
+            c.collected = true;
+            c.mesh.visible = false;
+            this.audio.playClueChime();
+            const found = this.world.clues.filter((x) => x.collected).length;
+            this.hud.renderClues(found, this.world.clues.length);
+            this.hud.toast(`Clue ${found}/4: ${c.name} — ${c.lore}`);
+          };
+          break;
+        }
+      }
+
+      if (!interactAction) {
+        for (const w of this.world.weapons) {
+          if (!w.collected && Math.hypot(this.playerPos.x - w.x, this.playerPos.z - w.z) < 2.1) {
+            const def = WEAPONS[w.weaponId];
+            prompt = `[E] Pick up ${def.name}`;
+            interactAction = () => {
+              w.collected = true;
+              w.mesh.visible = false;
+              this.audio.playClueChime();
+              if (!this.ownedWeapons.includes(w.weaponId)) {
+                this.ownedWeapons.push(w.weaponId);
+              }
+              this.equipWeapon(w.weaponId);
+              this.hud.toast(`Equipped ${def.name}: ${def.description}`);
+            };
+            break;
+          }
+        }
+      }
+
+      if (!interactAction) {
+        for (const b of this.world.barriers) {
+          if (b.state === "upright" && Math.hypot(this.playerPos.x - b.x, this.playerPos.z - b.z) < 2.3) {
+            prompt = "[E] Push Orange Barrier (Trip Smiley)";
+            interactAction = () => {
+              this.world.pushBarrier(b);
+              this.barriersPushed++;
+              this.audio.playBarrierCrash();
+              this.hud.toast("Barrier knocked down! Another orange barrier warped down the hall...");
+            };
+            break;
+          }
+        }
+      }
+
+      if (!interactAction) {
+        for (const spot of this.world.hidingSpots) {
+          if (Math.hypot(this.playerPos.x - spot.x, this.playerPos.z - spot.z) < spot.radius) {
+            prompt = `[E] Hide in ${spot.label}`;
+            interactAction = () => {
+              this.activeHidingSpot = spot;
+              this.playerPos.copy(spot.hidePos);
+              this.yaw = spot.lookYaw;
+              this.pitch = 0;
+              this.hud.setHiding(true, spot.label);
+              if (this.lastSmileyCanSee && this.smiley.state !== "defeated") {
+                this.spottedAmbushTimer = 0.85;
+              } else {
+                this.hud.toast("Hidden. Stay quiet until he passes.");
+              }
+            };
+            break;
+          }
+        }
+      }
+
+      if (!interactAction) {
+        const rd = Math.hypot(this.playerPos.x - this.world.riftPos.x, this.playerPos.z - this.world.riftPos.z);
+        if (rd < 2.5) {
+          const found = this.world.clues.filter((x) => x.collected).length;
+          if (found >= this.world.clues.length) {
+            prompt = "[E] Enter Stabilized Escape Rift";
+            interactAction = () => this.endRun("escape");
+          } else {
+            prompt = `Escape Rift Unstable — Need ${this.world.clues.length - found} more Clue(s)`;
+          }
+        }
+      }
+    }
+
+    this.hud.setPrompt(prompt);
+    if (inp.interactPressed && interactAction) {
+      interactAction();
+      if (this.mode !== "playing") return;
+    }
+
+    if (this.attackCooldown > 0) this.attackCooldown -= dt;
+    if (inp.attackPressed) {
+      this.performAttack();
+      if (this.mode !== "playing") return;
+    }
+
+    this.updateThrownDumbbell(dt);
+    this.updateClinicArm(dt);
+
+    const sRes = this.smiley.update(
+      dt,
+      this.totalTime,
+      this.playerPos,
+      Boolean(this.activeHidingSpot),
+      this.world.colliders,
+      this.world.barriers,
+      (dmg) => this.damagePlayer(dmg, "caught"),
+      () => {
+        this.audio.playBarrierCrash();
+        this.hud.toast("Smiley tripped over the fallen orange barrier!");
+      }
+    );
+    this.lastSmileyCanSee = sRes.canSeePlayer;
+    if (this.mode !== "playing") return;
+
+    this.updateEyesEvent(dt, inp.closeEyes, moving, sRes.distToPlayer);
+    if (this.mode !== "playing") return;
+
+    const riftReady = this.world.clues.every((c) => c.collected);
+    this.world.updateVisuals(this.totalTime, dt, riftReady);
+
+    this.audio.updateAmbience(dt, sRes.distToPlayer, moving && !this.activeHidingSpot, sprinting);
+
+    const bobY = moving && !this.activeHidingSpot ? Math.sin(this.bobPhase) * 0.045 : 0;
+    this.camera.position.set(this.playerPos.x, this.playerPos.y + bobY, this.playerPos.z);
+    this.camera.rotation.order = "YXZ";
+    this.camera.rotation.y = this.yaw;
+    this.camera.rotation.x = this.pitch;
+
+    if (this.swingAnim > 0) {
+      this.swingAnim = Math.max(0, this.swingAnim - dt * 4.2);
+      const s = Math.sin(this.swingAnim * Math.PI);
+      this.weaponGroup.position.set(0.36 - s * 0.16, -0.32 - s * 0.08, -0.58 - s * 0.24);
+      this.weaponGroup.rotation.x = -s * 0.85;
+    } else {
+      this.weaponGroup.position.set(0.36, -0.32 + bobY * 0.4, -0.58);
+      this.weaponGroup.rotation.x = 0;
+    }
+
+    this.hud.updateStats(
+      this.world.getAreaName(this.playerPos.x, this.playerPos.z),
+      this.hp,
+      this.stamina,
+      this.smiley.hp,
+      this.smiley.maxHp,
+      this.smiley.damagedOnce && this.smiley.state !== "defeated",
+      sRes.distToPlayer < 10
+    );
+  }
+
+  private stepFalling(dt: number): void {
+    this.fallTimer -= dt;
+    this.playerPos.y -= 11.5 * dt;
+    this.camera.position.copy(this.playerPos);
+    this.camera.rotation.order = "YXZ";
+    this.camera.rotation.x = Math.min(1.4, this.camera.rotation.x + dt * 2.2);
+    this.camera.rotation.z += dt * 1.4;
+    if (this.fallTimer <= 0) {
+      this.camera.rotation.z = 0;
+      this.endRun("fall");
+    }
+  }
+
+  private loop = (): void => {
+    requestAnimationFrame(this.loop);
+    const dt = Math.min(0.05, this.clock.getDelta());
+    this.totalTime += dt;
+
+    if (this.mode === "playing") {
+      this.stepPlaying(dt);
+    } else if (this.mode === "falling") {
+      this.stepFalling(dt);
+    } else if (this.mode === "title") {
+      this.camera.position.set(-15.5, 1.5, 15.0);
+      this.camera.lookAt(-12, 1.3, 10 + Math.sin(this.totalTime * 0.35) * 2.0);
+      this.world.updateVisuals(this.totalTime, dt, false);
+    }
+
+    this.renderer.render(this.scene, this.camera);
+  };
+}
