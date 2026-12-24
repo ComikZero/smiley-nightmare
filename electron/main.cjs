@@ -9,6 +9,7 @@ function createWindow() {
     minHeight: 540,
     title: "Smiley: Nightmare Dimension",
     backgroundColor: "#050508",
+    icon: path.join(__dirname, "icon.png"),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,

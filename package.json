@@ -50,7 +50,8 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "icon": "electron/icon.png"
     },
     "portable": {
       "artifactName": "Smiley-Nightmare-Dimension-Win11-x64-Portable.exe"
@@ -59,6 +60,7 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "artifactName": "Smiley-Nightmare-Dimension-Win11-x64-Setup.exe"
-    }
+    },
+    "icon": "electron/icon.png"
   }
 }
