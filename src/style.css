@@ -436,7 +436,7 @@ html, body, #app {
   inset: 0;
   z-index: 16;
   pointer-events: none;
-  opacity: 0.5; /* Com: 50% opacity so controls don't obstruct the view */
+  opacity: 0.25; /* Com: 25% opacity so controls don't obstruct the view */
 }
 
 #touch-joystick-zone {
