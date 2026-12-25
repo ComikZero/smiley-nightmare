@@ -16,9 +16,9 @@
     <link rel="icon" type="image/png" href="./icon.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
-    <script type="module" crossorigin src="./assets/index-CpEn6YoB.js"></script>
+    <script type="module" crossorigin src="./assets/index-2JtmLLOn.js"></script>
     <link rel="modulepreload" crossorigin href="./assets/three-q-9cw04b.js">
-    <link rel="stylesheet" crossorigin href="./assets/index-Q4-sdG2n.css">
+    <link rel="stylesheet" crossorigin href="./assets/index-C59w61Bg.css">
   </head>
   <body>
     <div id="app">
@@ -33,9 +33,18 @@
         <div class="eyelid eyelid-bottom"></div>
         <div class="eyes-text">KEEP YOUR EYES CLOSED...</div>
         <div class="eyes-sub" id="eyes-timer-text">Don't move. Wait for him to pass.</div>
+        <div class="safety-cue" id="eyes-safety-cue"></div>
       </div>
       <div id="hiding-overlay">
         <div class="hiding-slit" id="hiding-slit-label">HIDING — PRESS [E] TO EXIT</div>
+        <div class="safety-cue" id="hiding-safety-cue"></div>
+      </div>
+      <!-- Jumpscare kill strobe -->
+      <div id="kill-strobe"></div>
+      <!-- Heart-rate watch readout (shown while the wrist watch is raised) -->
+      <div id="watch-readout" aria-live="polite">
+        <canvas id="watch-readout-canvas" width="440" height="250"></canvas>
+        <div class="watch-hint" id="watch-readout-hint">TAB / Q · WATCH</div>
       </div>
       <div id="ambush-overlay">
         <div class="ambush-face" id="ambush-face"></div>
@@ -103,6 +112,7 @@
           <button id="touch-btn-eyes" class="t-btn t-eyes">HOLD EYES</button>
           <button id="touch-btn-weapon" class="t-btn t-weapon">WEAPON</button>
         </div>
+        <button id="touch-btn-watch" class="t-btn t-watch">WATCH</button>
       </div>
 
       <!-- Title / Start Overlay -->
@@ -119,8 +129,8 @@
             improvised weapons.
           </p>
           <div class="controls-summary">
-            <div><strong>Win 11 (KB+Mouse):</strong> WASD Move · Mouse Look · Shift Sprint · E Interact/Hide/Barrier · Click/Space Attack · Hold C Close Eyes · 1–4 Weapons</div>
-            <div><strong>Controller:</strong> L-Stick Move · R-Stick Look · L3/LB Sprint · A/X Interact · RT/RB Attack · Hold LT/B Close Eyes · Y/D-Pad Weapons</div>
+            <div><strong>Win 11 (KB+Mouse):</strong> WASD Move · Mouse Look · Shift Sprint · E Interact/Hide/Barrier · Click/Space Attack · Hold C Close Eyes · 1–4 Weapons · Tab/Q Heart-Rate Watch</div>
+            <div><strong>Controller:</strong> L-Stick Move · R-Stick Look · L3/LB Sprint · A/X Interact · RT/RB Attack · Hold LT/B Close Eyes · Y/D-Pad Weapons · Select/Back Heart-Rate Watch</div>
             <div><strong>Android Touch:</strong> Left Stick Move/Sprint · Right Drag Look · On-Screen Action Buttons</div>
           </div>
           <div class="title-actions">
@@ -154,7 +164,8 @@
           <div class="controls-summary compact">
             <div><strong>Rule 1:</strong> Never step into the glowing broken-floor portal holes.</div>
             <div><strong>Rule 2:</strong> Never let Smiley see you enter a hiding spot.</div>
-            <div><strong>Rule 3:</strong> When you hear <em>"Open your eyes"</em>, hold Close Eyes and stay still.</div>
+            <div><strong>Rule 3:</strong> When you hear <em>"Open your eyes"</em>, hold Close Eyes and stay still — only opening them while he's right in your face is deadly.</div>
+            <div><strong>Tip:</strong> Check your heart-rate watch (Tab / Q · WATCH · Select). When hiding or eyes closed, wait for the green <em>SAFE</em> cue.</div>
             <div><strong>Rule 4:</strong> Push orange Clinic barriers behind you to trip him during a chase.</div>
           </div>
           <div class="title-actions">
