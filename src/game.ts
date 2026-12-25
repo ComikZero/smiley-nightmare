@@ -141,6 +141,8 @@ export class SmileyGame {
     this.bindUi();
     this.bindAudioUnlock();
     this.bindMenuKeyboard();
+    this.bindPromptTap();
+    (window as unknown as { __smileyDebug?: unknown }).__smileyDebug = this;
     this.bindControllerTouchRestore();
     this.onResize();
     window.addEventListener("resize", () => this.onResize());
@@ -772,27 +774,37 @@ export class SmileyGame {
         this.hud.setHiding(false);
       };
     } else {
+      // Gather every interactable in range and use the closest one, so a nearby
+      // clue/weapon can't steal the prompt from a hiding spot you're standing at.
+      type Candidate = { dist: number; prompt: string; action: (() => void) | null };
+      const candidates: Candidate[] = [];
+
       for (const c of this.world.clues) {
-        if (!c.collected && Math.hypot(this.playerPos.x - c.x, this.playerPos.z - c.z) < 2.1) {
-          prompt = `[E] Pick up Clue: ${c.name}`;
-          interactAction = () => {
-            c.collected = true;
-            c.mesh.visible = false;
-            this.audio.playClueChime();
-            const found = this.world.clues.filter((x) => x.collected).length;
-            this.hud.renderClues(found, this.world.clues.length);
-            this.hud.toast(`Clue ${found}/4: ${c.name} — ${c.lore}`);
-          };
-          break;
+        const d = Math.hypot(this.playerPos.x - c.x, this.playerPos.z - c.z);
+        if (!c.collected && d < 2.1) {
+          candidates.push({
+            dist: d,
+            prompt: "[E] Pick up Clue: " + c.name,
+            action: () => {
+              c.collected = true;
+              c.mesh.visible = false;
+              this.audio.playClueChime();
+              const found = this.world.clues.filter((x) => x.collected).length;
+              this.hud.renderClues(found, this.world.clues.length);
+              this.hud.toast("Clue " + found + "/4: " + c.name + " — " + c.lore);
+            },
+          });
         }
       }
 
-      if (!interactAction) {
-        for (const w of this.world.weapons) {
-          if (!w.collected && Math.hypot(this.playerPos.x - w.x, this.playerPos.z - w.z) < 2.1) {
-            const def = WEAPONS[w.weaponId];
-            prompt = `[E] Pick up ${def.name}`;
-            interactAction = () => {
+      for (const w of this.world.weapons) {
+        const d = Math.hypot(this.playerPos.x - w.x, this.playerPos.z - w.z);
+        if (!w.collected && d < 2.1) {
+          const def = WEAPONS[w.weaponId];
+          candidates.push({
+            dist: d,
+            prompt: "[E] Pick up " + def.name,
+            action: () => {
               w.collected = true;
               w.mesh.visible = false;
               this.audio.playClueChime();
@@ -800,33 +812,36 @@ export class SmileyGame {
                 this.ownedWeapons.push(w.weaponId);
               }
               this.equipWeapon(w.weaponId);
-              this.hud.toast(`Equipped ${def.name}: ${def.description}`);
-            };
-            break;
-          }
+              this.hud.toast("Equipped " + def.name + ": " + def.description);
+            },
+          });
         }
       }
 
-      if (!interactAction) {
-        for (const b of this.world.barriers) {
-          if (b.state === "upright" && Math.hypot(this.playerPos.x - b.x, this.playerPos.z - b.z) < 2.3) {
-            prompt = "[E] Push Orange Barrier (Trip Smiley)";
-            interactAction = () => {
+      for (const b of this.world.barriers) {
+        const d = Math.hypot(this.playerPos.x - b.x, this.playerPos.z - b.z);
+        if (b.state === "upright" && d < 2.3) {
+          candidates.push({
+            dist: d,
+            prompt: "[E] Push Orange Barrier (Trip Smiley)",
+            action: () => {
               this.world.pushBarrier(b);
               this.barriersPushed++;
               this.audio.playBarrierCrash();
               this.hud.toast("Barrier knocked down! Another orange barrier warped down the hall...");
-            };
-            break;
-          }
+            },
+          });
         }
       }
 
-      if (!interactAction) {
-        for (const spot of this.world.hidingSpots) {
-          if (Math.hypot(this.playerPos.x - spot.x, this.playerPos.z - spot.z) < spot.radius) {
-            prompt = `[E] Hide in ${spot.label}`;
-            interactAction = () => {
+      for (const spot of this.world.hidingSpots) {
+        const d = SmileyGame.distanceToHidingSpot(this.playerPos.x, this.playerPos.z, spot);
+        if (d < spot.radius) {
+          candidates.push({
+            // Slight bias so standing right beside a hiding spot prefers hiding.
+            dist: Math.max(0, d - 0.25),
+            prompt: "[E] Hide in " + spot.label,
+            action: () => {
               this.activeHidingSpot = spot;
               this.playerPos.copy(spot.hidePos);
               this.yaw = spot.lookYaw;
@@ -837,23 +852,31 @@ export class SmileyGame {
               } else {
                 this.hud.toast("Hidden. Stay quiet until he passes.");
               }
-            };
-            break;
-          }
+            },
+          });
         }
       }
 
-      if (!interactAction) {
+      {
         const rd = Math.hypot(this.playerPos.x - this.world.riftPos.x, this.playerPos.z - this.world.riftPos.z);
         if (rd < 2.5) {
           const found = this.world.clues.filter((x) => x.collected).length;
           if (found >= this.world.clues.length) {
-            prompt = "[E] Enter Stabilized Escape Rift";
-            interactAction = () => this.endRun("escape");
+            candidates.push({ dist: rd, prompt: "[E] Enter Stabilized Escape Rift", action: () => this.endRun("escape") });
           } else {
-            prompt = `Escape Rift Unstable — Need ${this.world.clues.length - found} more Clue(s)`;
+            candidates.push({
+              dist: rd,
+              prompt: "Escape Rift Unstable — Need " + (this.world.clues.length - found) + " more Clue(s)",
+              action: null,
+            });
           }
         }
+      }
+
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => a.dist - b.dist);
+        prompt = candidates[0].prompt;
+        interactAction = candidates[0].action;
       }
     }
 
@@ -1058,6 +1081,40 @@ export class SmileyGame {
         this.controllerInUse = true;
         this.input.setTouchHiddenForController(true);
       }
+    });
+  }
+
+  /** Distance from a point to a hiding spot (to its furniture footprint when bounds are set). */
+  private static distanceToHidingSpot(px: number, pz: number, spot: HidingSpot): number {
+    if (spot.bounds) {
+      const cx = Math.max(spot.bounds.minX, Math.min(px, spot.bounds.maxX));
+      const cz = Math.max(spot.bounds.minZ, Math.min(pz, spot.bounds.maxZ));
+      return Math.hypot(px - cx, pz - cz);
+    }
+    return Math.hypot(px - spot.x, pz - spot.z);
+  }
+
+  /** Tapping the on-screen prompt pill also interacts (handy on touch devices). */
+  private bindPromptTap(): void {
+    const el = document.getElementById("interact-prompt");
+    if (!el) return;
+    let lastTouch = 0;
+    const fire = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.mode === "playing") this.input.queueInteract();
+    };
+    el.addEventListener(
+      "touchstart",
+      (e) => {
+        lastTouch = performance.now();
+        fire(e);
+      },
+      { passive: false }
+    );
+    el.addEventListener("click", (e) => {
+      if (performance.now() - lastTouch < 800) return;
+      fire(e);
     });
   }
 

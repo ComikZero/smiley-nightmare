@@ -82,6 +82,10 @@ export class InputManager {
     this.syncTouchVisibility();
   }
 
+  public queueInteract(): void {
+    this.queuedInteract = true;
+  }
+
   public clearQueuedPause(): void {
     this.queuedPause = false;
   }
@@ -300,17 +304,22 @@ export class InputManager {
     const bindTap = (id: string, cb: () => void) => {
       const el = document.getElementById(id);
       if (!el) return;
+      let lastTouchTap = 0;
       el.addEventListener(
         "touchstart",
         (e) => {
           e.preventDefault();
           e.stopPropagation();
+          lastTouchTap = performance.now();
           cb();
         },
         { passive: false }
       );
       el.addEventListener("click", (e) => {
         e.stopPropagation();
+        // Mobile browsers fire a synthetic click after touchstart; ignore it so one
+        // tap = one action (otherwise USE/HIDE would hide and instantly un-hide).
+        if (performance.now() - lastTouchTap < 800) return;
         cb();
       });
     };

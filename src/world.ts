@@ -219,17 +219,31 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
   addLight(-8.0, 2.9, 12, 0xffb86c, 1.4, 13);  // Warm living room lamp
 
   // Bedroom Bed (Hiding spot under the bed!)
-  addPropBox(-18.2, 0.52, 12.0, 2.3, 0.52, 1.8, new THREE.MeshLambertMaterial({ color: 0x6b2737 }), true);
+  // Mattress + frame raised on 4 legs so there is a real crawlspace underneath (y 0..0.48).
+  const bedMat = new THREE.MeshLambertMaterial({ color: 0x6b2737 });
+  addPropBox(-18.2, 0.665, 12.0, 2.3, 0.37, 1.8, bedMat, true); // mattress/frame: y 0.48..0.85
+  const bedLegMat = new THREE.MeshLambertMaterial({ color: 0x3b2416 });
+  for (const [lx, lz] of [
+    [-19.22, 11.22],
+    [-17.18, 11.22],
+    [-19.22, 12.78],
+    [-17.18, 12.78],
+  ]) {
+    addPropBox(lx, 0.24, lz, 0.12, 0.48, 0.12, bedLegMat, false);
+  }
+  // Dark underside so the crawlspace reads as shadow from outside.
+  addPropBox(-18.2, 0.475, 12.0, 2.2, 0.02, 1.7, new THREE.MeshLambertMaterial({ color: 0x120a0c }), false);
   addPropBox(-19.2, 0.95, 12.0, 0.2, 1.3, 1.85, matDarkWood, false);
   hidingSpots.push({
     id: "hide-bed",
     label: "Under the Bed",
-    x: -16.5,
+    x: -18.2,
     z: 12.0,
-    hidePos: new THREE.Vector3(-18.0, 0.48, 12.0),
-    exitPos: new THREE.Vector3(-16.4, 1.45, 12.0),
-    lookYaw: -Math.PI / 2,
-    radius: 2.2,
+    hidePos: new THREE.Vector3(-18.2, 0.3, 12.0), // under the mattress, clear of legs
+    exitPos: new THREE.Vector3(-16.3, 1.45, 12.0), // east side, outside the bed collider
+    lookYaw: -Math.PI / 2, // look out east into the bedroom
+    radius: 1.5, // distance from the bed footprint: any accessible side
+    bounds: { minX: -19.35, maxX: -17.05, minZ: 11.1, maxZ: 12.9 },
   });
 
   // Bedroom Desk + Clue 1 (Torn Family Photo)
@@ -284,12 +298,13 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
   hidingSpots.push({
     id: "hide-cabinet",
     label: "Antique Cabinet",
-    x: -17.1,
+    x: -18.6,
     z: -5.0,
-    hidePos: new THREE.Vector3(-18.3, 1.15, -5.0),
+    hidePos: new THREE.Vector3(-18.6, 1.15, -5.0),
     exitPos: new THREE.Vector3(-16.8, 1.45, -5.0),
     lookYaw: -Math.PI / 2,
-    radius: 2.1,
+    radius: 1.5,
+    bounds: { minX: -19.15, maxX: -18.05, minZ: -5.75, maxZ: -4.25 },
   });
 
   // Indoor Swing Set (center of Antique Shop)
@@ -476,12 +491,13 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
   hidingSpots.push({
     id: "hide-catacomb",
     label: "Collapsed Brick Crawlspace",
-    x: 19.0,
+    x: 20.6,
     z: -5.5,
-    hidePos: new THREE.Vector3(20.2, 0.55, -5.5),
+    hidePos: new THREE.Vector3(20.6, 0.55, -5.5),
     exitPos: new THREE.Vector3(18.6, 1.45, -5.5),
     lookYaw: Math.PI / 2,
-    radius: 2.2,
+    radius: 1.5,
+    bounds: { minX: 19.8, maxX: 21.4, minZ: -6.55, maxZ: -4.45 },
   });
 
   // Stone Altar for Clue 4

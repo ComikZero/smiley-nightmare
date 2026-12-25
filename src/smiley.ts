@@ -57,12 +57,37 @@ export class SmileyEntity {
       bodyMat,
       bodyMat,
       bodyMat,
-      new THREE.MeshBasicMaterial({ map: faceTex }), // +Z front
+      bodyMat, // +Z front: covered by the real-face plate below
       bodyMat,
     ];
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.72, 0.56), headMats);
     head.position.y = 2.55;
     this.group.add(head);
+
+    // Real Smiley face (cropped from Com's portrait) on a slightly curved plate
+    // in front of the head, with soft alpha edges so the fur blends into the head.
+    const facePlate = new THREE.PlaneGeometry(1.08, 1.08, 12, 12);
+    const pos = facePlate.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      pos.setZ(i, -0.22 * (x * x + y * y));
+    }
+    facePlate.computeVertexNormals();
+    const realFace = new THREE.TextureLoader().load("./smiley-face.png");
+    realFace.colorSpace = THREE.SRGBColorSpace;
+    const faceMat = new THREE.MeshBasicMaterial({
+      map: realFace,
+      transparent: true,
+      alphaTest: 0.05,
+      depthWrite: false,
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+    });
+    const face = new THREE.Mesh(facePlate, faceMat);
+    face.position.set(0, 2.6, 0.36);
+    face.renderOrder = 2;
+    this.group.add(face);
 
     this.group.position.copy(this.pos);
     scene.add(this.group);

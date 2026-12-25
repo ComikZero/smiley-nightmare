@@ -201,7 +201,7 @@ html, body, #app {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 14;
+  z-index: 19; /* above touch zones so the prompt pill can be tapped */
 }
 
 .hud-top {
@@ -351,6 +351,9 @@ html, body, #app {
 
 #interact-prompt {
   position: fixed;
+  z-index: 18; /* above touch zones (16/17) so the pill itself can be tapped */
+  pointer-events: auto;
+  cursor: pointer;
   top: 57%;
   left: 50%;
   transform: translateX(-50%);

@@ -33,8 +33,8 @@ export class HudManager {
 
   public onSelectWeapon: ((id: WeaponId) => void) | null = null;
 
-  constructor(smileyDataUrl: string) {
-    this.ambushFace.style.backgroundImage = `url(${smileyDataUrl})`;
+  constructor(_smileyDataUrl: string) {
+    this.ambushFace.style.backgroundImage = `url(./smiley-face.png)`;
     this.renderClues(0, 4);
     this.renderWeapons([], null);
   }
@@ -141,7 +141,7 @@ export class HudManager {
   public setHiding(hiding: boolean, spotLabel?: string): void {
     this.hidingOverlay.classList.toggle("active", hiding);
     if (spotLabel) {
-      this.hidingLabel.textContent = `HIDING: ${spotLabel.toUpperCase()} — PRESS [E] TO EXIT`;
+      this.hidingLabel.textContent = `HIDING: ${spotLabel.toUpperCase()} — PRESS [E] / USE TO EXIT`;
     }
   }
 

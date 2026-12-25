@@ -45,6 +45,8 @@ export interface HidingSpot {
   exitPos: THREE.Vector3;
   lookYaw: number;
   radius: number;
+  /** Optional furniture footprint; when set, the trigger is "within radius of these bounds". */
+  bounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
 export interface ClueItem {
