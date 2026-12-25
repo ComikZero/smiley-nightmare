@@ -706,3 +706,27 @@ html, body, #app {
     white-space: nowrap;
   }
 }
+
+/* TV / controller focus highlight */
+button.tv-focus,
+button:focus-visible {
+  outline: 3px solid #f8e08a;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 5px rgba(248, 224, 138, 0.28), 0 0 22px rgba(248, 224, 138, 0.35);
+}
+
+/* Android TV overscan: keep HUD and controls inside the safe area (~5%) */
+body.tv-device .hud-top {
+  padding-top: max(5vh, env(safe-area-inset-top));
+  padding-left: max(5vw, env(safe-area-inset-left));
+  padding-right: max(5vw, env(safe-area-inset-right));
+}
+body.tv-device #weapon-bar {
+  bottom: max(5vh, env(safe-area-inset-bottom));
+}
+body.tv-device #interact-prompt {
+  bottom: 18%;
+}
+body.tv-device #touch-controls {
+  display: none !important;
+}

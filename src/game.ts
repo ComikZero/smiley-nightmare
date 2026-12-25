@@ -12,6 +12,7 @@ import {
   WeaponId,
 } from "./types";
 import { buildWorld, BuiltWorld } from "./world";
+import { isTvDevice, readMenuPad, type MenuPadState } from "./tv";
 
 interface ThrownDumbbell {
   mesh: THREE.Group;
@@ -37,6 +38,10 @@ export class SmileyGame {
   private hud: HudManager;
 
   private quality: QualityLevel;
+  private isTv = false;
+  private menuPadPrev: MenuPadState | null = null;
+  private pauseChoice = 0; // 0 = Resume, 1 = Restart
+  private controllerInUse = false;
   private mode: "title" | "playing" | "paused" | "falling" | "ended" = "title";
   private clock = new THREE.Clock();
   private totalTime = 0;
@@ -81,6 +86,11 @@ export class SmileyGame {
       "ontouchstart" in window ||
       navigator.maxTouchPoints > 0;
     this.quality = isMobile ? "low" : "medium";
+    this.isTv = isTvDevice();
+    if (this.isTv) {
+      this.quality = "medium";
+      document.body.classList.add("tv-device");
+    }
 
     try {
       this.renderer = new THREE.WebGLRenderer({
@@ -130,11 +140,15 @@ export class SmileyGame {
     this.applyQuality(this.quality);
     this.bindUi();
     this.bindAudioUnlock();
+    this.bindMenuKeyboard();
+    this.bindControllerTouchRestore();
     this.onResize();
     window.addEventListener("resize", () => this.onResize());
 
     this.resetRun();
     this.hud.showTitle();
+    this.pauseChoice = 0;
+    this.setMenuFocus(0);
     this.loop();
   }
 
@@ -289,6 +303,7 @@ export class SmileyGame {
     this.input.active = true;
     this.input.syncTouchVisibility();
     this.hud.showPlaying();
+    this.clearMenuFocus();
     this.input.requestPointerLock();
     this.hud.toast("Find 4 Clues to stabilize the north Hallway Rift—or fight Smiley.");
   }
@@ -299,6 +314,14 @@ export class SmileyGame {
     this.input.active = !paused;
     this.input.syncTouchVisibility();
     this.hud.showPause(paused);
+    if (paused) {
+      this.pauseChoice = 0;
+      this.menuPadPrev = readMenuPad();
+      this.setMenuFocus(0);
+    } else {
+      this.clearMenuFocus();
+      this.input.clearQueuedPause();
+    }
     if (paused) this.input.exitPointerLock();
     else this.input.requestPointerLock();
   }
@@ -309,6 +332,9 @@ export class SmileyGame {
     this.input.syncTouchVisibility();
     this.input.exitPointerLock();
     const cluesFound = this.world.clues.filter((c) => c.collected).length;
+    this.pauseChoice = 0;
+    this.menuPadPrev = readMenuPad();
+    window.setTimeout(() => this.setMenuFocus(0), 0);
     this.hud.showEnding({
       elapsedSec: this.elapsedRun,
       cluesFound,
@@ -910,19 +936,148 @@ export class SmileyGame {
     }
   }
 
+  /** Controller / TV-remote activity hides touch controls; a screen touch brings them back. */
+  private updateControllerTouchVisibility(): void {
+    const pad = readMenuPad();
+    if (pad.anyActivity && !this.controllerInUse) {
+      this.controllerInUse = true;
+      this.input.setTouchHiddenForController(true);
+    }
+  }
+
+  private bindControllerTouchRestore(): void {
+    const restore = () => {
+      if (!this.controllerInUse) return;
+      this.controllerInUse = false;
+      this.input.setTouchHiddenForController(false);
+    };
+    window.addEventListener("touchstart", restore, { passive: true });
+  }
+
+  private menuItems(): HTMLElement[] {
+    if (this.mode === "title") {
+      return [
+        document.getElementById("btn-start"),
+        ...Array.from(document.querySelectorAll<HTMLElement>("#title-screen .q-btn")),
+      ].filter((e): e is HTMLElement => Boolean(e));
+    }
+    if (this.mode === "paused") {
+      return [
+        document.getElementById("btn-resume"),
+        document.getElementById("btn-restart-pause"),
+        ...Array.from(document.querySelectorAll<HTMLElement>("#pause-screen .q-btn")),
+      ].filter((e): e is HTMLElement => Boolean(e));
+    }
+    if (this.mode === "ended") {
+      return [document.getElementById("btn-restart")].filter((e): e is HTMLElement => Boolean(e));
+    }
+    return [];
+  }
+
+  private setMenuFocus(index: number): void {
+    const items = this.menuItems();
+    document.querySelectorAll(".tv-focus").forEach((e) => e.classList.remove("tv-focus"));
+    if (items.length === 0) return;
+    this.pauseChoice = ((index % items.length) + items.length) % items.length;
+    const el = items[this.pauseChoice];
+    el.classList.add("tv-focus");
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+  }
+
+  private clearMenuFocus(): void {
+    document.querySelectorAll(".tv-focus").forEach((e) => e.classList.remove("tv-focus"));
+  }
+
+  private menuMove(dir: number): void {
+    this.setMenuFocus(this.pauseChoice + dir);
+  }
+
+  private menuConfirm(): void {
+    const items = this.menuItems();
+    const el = items[this.pauseChoice] ?? items[0];
+    this.audio.unlock();
+    if (el) el.click();
+  }
+
+  private menuBack(): void {
+    if (this.mode === "paused") this.setPaused(false);
+  }
+
+  private menuRestart(): void {
+    if (this.mode === "paused" || this.mode === "ended") {
+      this.audio.unlock();
+      this.startRun();
+    }
+  }
+
+  /** Gamepad polling for title / pause / ending screens. */
+  private stepMenu(): void {
+    const pad = readMenuPad();
+    const prev = this.menuPadPrev;
+    this.menuPadPrev = pad;
+    if (!pad.connected) return;
+    if (!prev) return;
+    const edge = (k: keyof MenuPadState) => Boolean(pad[k]) && !prev[k];
+    if (edge("up")) this.menuMove(-1);
+    if (edge("down")) this.menuMove(1);
+    if (edge("confirm") || edge("start")) this.menuConfirm();
+    if (edge("back")) this.menuBack();
+    if (edge("restart")) this.menuRestart();
+  }
+
+  private bindMenuKeyboard(): void {
+    window.addEventListener("keydown", (e) => {
+      if (e.repeat) return;
+      const inMenu = this.mode === "title" || this.mode === "paused" || this.mode === "ended";
+      if (!inMenu) {
+        // Back / remote Back during play is handled by Escape in InputManager (pause).
+        return;
+      }
+      const k = e.key;
+      const code = e.code;
+      const confirm =
+        k === "Enter" || code === "Enter" || code === "NumpadEnter" || code === "Space" || k === " " || k === "Select";
+      const up = code === "ArrowUp" || k === "ArrowUp";
+      const down = code === "ArrowDown" || k === "ArrowDown";
+      const left = code === "ArrowLeft" || k === "ArrowLeft";
+      const right = code === "ArrowRight" || k === "ArrowRight";
+      const back = code === "Escape" || k === "Escape" || k === "BrowserBack" || k === "GoBack" || code === "Backspace";
+      const restart = code === "KeyR" || code === "KeyY";
+      if (confirm || up || down || left || right || back || restart) e.preventDefault();
+      if (up || left) this.menuMove(-1);
+      else if (down || right) this.menuMove(1);
+      else if (confirm) this.menuConfirm();
+      else if (back) this.menuBack();
+      else if (restart) this.menuRestart();
+      // TV remote D-pad / controller keys count as controller use.
+      if (this.isTv || up || down || left || right) {
+        this.controllerInUse = true;
+        this.input.setTouchHiddenForController(true);
+      }
+    });
+  }
+
   private loop = (): void => {
     requestAnimationFrame(this.loop);
     const dt = Math.min(0.05, this.clock.getDelta());
     this.totalTime += dt;
 
+    this.updateControllerTouchVisibility();
     if (this.mode === "playing") {
       this.stepPlaying(dt);
+    } else if (this.mode === "title" || this.mode === "paused" || this.mode === "ended") {
+      this.stepMenu();
+      if (this.mode === "title") {
+        this.camera.position.set(-15.5, 1.5, 15.0);
+        this.camera.lookAt(-12, 1.3, 10 + Math.sin(this.totalTime * 0.35) * 2.0);
+        this.world.updateVisuals(this.totalTime, dt, false);
+      }
     } else if (this.mode === "falling") {
       this.stepFalling(dt);
-    } else if (this.mode === "title") {
-      this.camera.position.set(-15.5, 1.5, 15.0);
-      this.camera.lookAt(-12, 1.3, 10 + Math.sin(this.totalTime * 0.35) * 2.0);
-      this.world.updateVisuals(this.totalTime, dt, false);
     }
 
     this.renderer.render(this.scene, this.camera);

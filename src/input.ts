@@ -1,3 +1,4 @@
+import { isTvDevice } from "./tv";
 export interface InputFrame {
   moveX: number; // -1 left .. +1 right
   moveZ: number; // -1 back .. +1 forward
@@ -31,6 +32,8 @@ export class InputManager {
 
   // Touch state
   private touchEnabled = false;
+  public readonly isTv: boolean = false;
+  private touchHiddenForController = false;
   private joyTouchId: number | null = null;
   private joyOriginX = 0;
   private joyOriginY = 0;
@@ -54,6 +57,9 @@ export class InputManager {
       window.matchMedia?.("(pointer: coarse)").matches ||
       "ontouchstart" in window ||
       navigator.maxTouchPoints > 0;
+    // Android TV / Google TV: no touchscreen, play with a controller or remote.
+    this.isTv = isTvDevice();
+    if (this.isTv) this.touchEnabled = false;
 
     this.bindKeyboardMouse();
     this.bindTouch();
@@ -69,6 +75,17 @@ export class InputManager {
     this.syncTouchVisibility();
   }
 
+  /** Hide on-screen touch controls while a controller / TV remote is being used. */
+  public setTouchHiddenForController(hidden: boolean): void {
+    if (this.touchHiddenForController === hidden) return;
+    this.touchHiddenForController = hidden;
+    this.syncTouchVisibility();
+  }
+
+  public clearQueuedPause(): void {
+    this.queuedPause = false;
+  }
+
   public toggleTouch(): boolean {
     this.touchEnabled = !this.touchEnabled;
     this.syncTouchVisibility();
@@ -78,7 +95,11 @@ export class InputManager {
   public syncTouchVisibility(): void {
     const el = document.getElementById("touch-controls");
     const btn = document.getElementById("btn-touch-toggle");
-    if (el) el.classList.toggle("hidden", !this.touchEnabled || !this.active);
+    if (el)
+      el.classList.toggle(
+        "hidden",
+        !this.touchEnabled || !this.active || this.touchHiddenForController || this.isTv
+      );
     if (btn) btn.classList.toggle("active", this.touchEnabled);
   }
 
@@ -110,7 +131,8 @@ export class InputManager {
       this.keys.add(code);
 
       if (code === "Escape") {
-        this.queuedPause = true;
+        // Only queue a pause while actually playing; menus handle Escape themselves.
+        if (this.active) this.queuedPause = true;
         return;
       }
       if (!this.active) return;
