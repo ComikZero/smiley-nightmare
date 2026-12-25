@@ -468,6 +468,74 @@ export class SoundEngine {
 
   // ---------------------------------------------------------------- player
   /** Footstep synced to the walk/sprint bob. Alternating feet get slight variation. */
+  /** Subtle low dread swell when Smiley enters the house. */
+  public playDreadSwell(): void {
+    if (!this.ready() || !this.ctx || !this.master) return;
+    const now = this.ctx.currentTime;
+    for (const [f0, f1, vol, type] of [
+      [38, 62, 0.22, "sine"],
+      [57, 93, 0.08, "triangle"],
+      [76, 121, 0.035, "sawtooth"],
+    ] as [number, number, number, OscillatorType][]) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      const flt = this.ctx.createBiquadFilter();
+      flt.type = "lowpass";
+      flt.frequency.value = 320;
+      osc.type = type;
+      osc.frequency.setValueAtTime(f0, now);
+      osc.frequency.exponentialRampToValueAtTime(f1, now + 2.4);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(vol, now + 1.6);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 3.4);
+      osc.connect(flt);
+      flt.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 3.5);
+    }
+  }
+
+  /** Soft relieved exhale + gentle chime when it becomes safe to come out / open your eyes. */
+  public playRelief(): void {
+    if (!this.ready() || !this.ctx || !this.master) return;
+    this.noise(1.1, "bandpass", 900, 0.9, 0.07, 0.02, 0.25, 420);
+    const now = this.ctx.currentTime;
+    for (const [f, t] of [
+      [659.25, 0.15],
+      [987.77, 0.42],
+    ] as [number, number][]) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, now + t);
+      g.gain.exponentialRampToValueAtTime(0.06, now + t + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + t + 1.1);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now + t);
+      osc.stop(now + t + 1.2);
+    }
+  }
+
+  /** Tiny watch beep when raising / stowing the heart-rate watch. */
+  public playWatchBeep(): void {
+    if (!this.ready()) return;
+    this.tone("square", 1760, 1760, 0.05, 0.025);
+  }
+
+  /** Jumpscare kill impact: sharp horror thud + grab scrape. */
+  public playKillImpact(): void {
+    if (!this.ready() || !this.ctx || !this.master) return;
+    this.tone("sine", 150, 32, 0.55, 0.9);
+    this.tone("triangle", 90, 40, 0.4, 0.4, 0.02);
+    this.noise(0.35, "lowpass", 1800, 0.7, 0.55, 0, 0.003, 300);
+    this.noise(0.5, "bandpass", 2400, 1.4, 0.22, 0.08, 0.02, 700);
+    // Harsh strobe stabs
+    for (let i = 0; i < 4; i++) this.noise(0.06, "highpass", 1500, 0.8, 0.18, 0.25 + i * 0.2);
+  }
+
   public playFootstep(sprinting: boolean, foot: number): void {
     if (!this.ready()) return;
     const v = (sprinting ? 0.2 : 0.1) * (0.85 + Math.random() * 0.3);

@@ -12,6 +12,7 @@ export interface InputFrame {
   weaponCyclePressed: number; // -1, 0, +1
   mutePressed: boolean;
   pausePressed: boolean;
+  watchPressed: boolean;
 }
 
 export class InputManager {
@@ -29,6 +30,7 @@ export class InputManager {
   private queuedCycle = 0;
   private queuedMute = false;
   private queuedPause = false;
+  private queuedWatch = false;
 
   // Touch state
   private touchEnabled = false;
@@ -151,6 +153,11 @@ export class InputManager {
       if (code === "Digit2") this.queuedSlot = 2;
       if (code === "Digit3") this.queuedSlot = 3;
       if (code === "Digit4") this.queuedSlot = 4;
+      // Heart-rate watch: Tab or Q (F also works). Tab is swallowed so focus never leaves the game.
+      if (code === "Tab" || code === "KeyQ" || code === "KeyF") {
+        if (code === "Tab") e.preventDefault();
+        if (this.active) this.queuedWatch = true;
+      }
     });
 
     window.addEventListener("keyup", (e) => {
@@ -327,6 +334,7 @@ export class InputManager {
     bindTap("touch-btn-interact", () => (this.queuedInteract = true));
     bindTap("touch-btn-attack", () => (this.queuedAttack = true));
     bindTap("touch-btn-weapon", () => (this.queuedCycle = 1));
+    bindTap("touch-btn-watch", () => (this.queuedWatch = true));
 
     const eyesBtn = document.getElementById("touch-btn-eyes");
     if (eyesBtn) {
@@ -395,6 +403,7 @@ export class InputManager {
     let weaponCyclePressed = this.queuedCycle;
     const mutePressed = this.queuedMute;
     let pausePressed = this.queuedPause;
+    const watchPressed = this.queuedWatch;
 
     this.queuedInteract = false;
     this.queuedAttack = false;
@@ -402,6 +411,7 @@ export class InputManager {
     this.queuedCycle = 0;
     this.queuedMute = false;
     this.queuedPause = false;
+    this.queuedWatch = false;
 
     // Gamepad API (Windows 11 Xbox/PS/USB + Android Bluetooth/USB controllers)
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
@@ -432,6 +442,7 @@ export class InputManager {
       if (justPressed(3) || justPressed(15)) weaponCyclePressed = 1; // Y or D-Pad Right
       if (justPressed(14)) weaponCyclePressed = -1; // D-Pad Left
       if (justPressed(9)) pausePressed = true; // Start
+      if (justPressed(8)) this.queuedWatch = true; // Select / Back / View: heart-rate watch
 
       this.prevPadButtons = pad.buttons.map((b) => Boolean(b.pressed));
     }
@@ -455,6 +466,7 @@ export class InputManager {
       weaponCyclePressed,
       mutePressed,
       pausePressed,
+      watchPressed,
     };
   }
 }

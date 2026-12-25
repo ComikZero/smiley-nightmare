@@ -48,6 +48,8 @@ export class SmileyEntity {
   public staggerTimer = 0;
   public attackCooldown = 0;
   public damagedOnce = false;
+  /** False until the player finds the first clue: Smiley is not in the world yet. */
+  public spawned = false;
 
   private waypoints: THREE.Vector3[] = [
     new THREE.Vector3(0, 0, -13),
@@ -208,9 +210,11 @@ export class SmileyEntity {
     this.staggerTimer = 0;
     this.attackCooldown = 0;
     this.damagedOnce = false;
+    this.spawned = false;
     this.pos.set(0, 0, -6.5);
     this.wpIndex = 0;
-    this.group.visible = true;
+    this.group.visible = false;
+    this.group.position.y = 0;
     this.group.position.copy(this.pos);
     this.lungeTimer = 0;
     this.flinchTimer = 0;
@@ -243,8 +247,17 @@ export class SmileyEntity {
     return true;
   }
 
+  /** Put Smiley into the world at a given spot (after the first clue, or when the mimic is exposed). */
+  public spawnAt(x: number, z: number): void {
+    this.spawned = true;
+    this.pos.set(x, 0, z);
+    this.group.position.set(x, 0, z);
+    this.group.visible = this.state !== "defeated";
+    if (this.state !== "defeated") this.state = "patrol";
+  }
+
   public takeDamage(amount: number, staggerSec: number, knockFrom?: THREE.Vector3): boolean {
-    if (this.state === "defeated") return false;
+    if (this.state === "defeated" || !this.spawned) return false;
     this.damagedOnce = true;
     this.hp = Math.max(0, this.hp - amount);
     this.staggerTimer = Math.max(this.staggerTimer, staggerSec);
@@ -277,6 +290,10 @@ export class SmileyEntity {
     onHitPlayer: (dmg: number) => void,
     onBarrierTrip: () => void
   ): { canSeePlayer: boolean; distToPlayer: number } {
+    if (!this.spawned) {
+      this.group.visible = false;
+      return { canSeePlayer: false, distToPlayer: 999 };
+    }
     const distToPlayer = Math.hypot(playerPos.x - this.pos.x, playerPos.z - this.pos.z);
     const before = { x: this.pos.x, z: this.pos.z };
     let result: { canSeePlayer: boolean; distToPlayer: number };
@@ -396,6 +413,63 @@ export class SmileyEntity {
     result = { canSeePlayer: canSee, distToPlayer };
     this.animate(dt, time, playerPos, playerHidden, distToPlayer, dt > 0 ? moved / dt : 0);
     return result;
+  }
+
+  /**
+   * Jumpscare kill pose. t = seconds into the kill sequence.
+   * variant: "catch" (lunge + both arms grab), "ambush" (low crawl, arms reaching), "eyes" (tilted head surge, hands slam in).
+   */
+  public poseKill(t: number, variant: "catch" | "ambush" | "eyes"): void {
+    const grab = Math.min(1, Math.max(0, (t - 0.18) / 0.32));
+    const g = 1 - Math.pow(1 - grab, 3);
+    const shake = t > 0.3 ? 1 : t / 0.3;
+    // Manic head snap back and forth
+    const snap = Math.sin(t * 47) * 0.55 + Math.sin(t * 31 + 1.1) * 0.25;
+    this.rig.position.y = 0;
+    this.upper.rotation.set(0, 0, 0);
+    this.torsoPivot.scale.set(1, 1, 1);
+    if (variant === "ambush") {
+      // Low crawl: body pitched forward, arms reaching ahead past the bed frame
+      this.rig.position.y = -0.55;
+      this.upper.rotation.x = 1.05 + Math.sin(t * 23) * 0.06 * shake;
+      this.headPivot.rotation.set(-0.95 + Math.sin(t * 39) * 0.12 * shake, snap * 0.5 * shake, snap * 0.8 * shake);
+      this.armL.rotation.set(-2.55 + (1 - g) * 0.6, 0, 0.25 - g * 0.35);
+      this.armR.rotation.set(-2.55 + (1 - g) * 0.6, 0, -0.25 + g * 0.35);
+      this.legL.rotation.x = 1.2;
+      this.legR.rotation.x = 1.0;
+    } else if (variant === "eyes") {
+      this.upper.rotation.x = 0.35 + g * 0.25;
+      this.headPivot.rotation.set(0.1, snap * 0.45 * shake, 0.55 + snap * 0.7 * shake);
+      this.armL.rotation.set(-1.35 - g * 0.25, 0, 1.15 - g * 0.95);
+      this.armR.rotation.set(-1.35 - g * 0.25, 0, -1.15 + g * 0.95);
+      this.legL.rotation.x = 0;
+      this.legR.rotation.x = 0;
+    } else {
+      this.upper.rotation.x = 0.3 + g * 0.3;
+      this.headPivot.rotation.set(0.05, snap * 0.5 * shake, snap * 0.9 * shake);
+      // Arms whip in from the sides to grab the camera
+      this.armL.rotation.set(-1.2 - g * 0.45, 0, 1.35 - g * 1.1 + Math.sin(t * 41) * 0.08 * shake);
+      this.armR.rotation.set(-1.2 - g * 0.45, 0, -1.35 + g * 1.1 - Math.sin(t * 37) * 0.08 * shake);
+      this.legL.rotation.x = 0;
+      this.legR.rotation.x = 0;
+    }
+    const stretch = 1 + g * 0.35;
+    this.armL.scale.set(1, stretch, 1);
+    this.armR.scale.set(1, stretch, 1);
+  }
+
+  /** Restore neutral rig offsets after a kill sequence. */
+  public clearKillPose(): void {
+    this.rig.position.y = 0;
+    this.upper.rotation.set(0, 0, 0);
+    this.headPivot.rotation.set(0, 0, 0);
+    this.armL.rotation.set(0, 0, 0.08);
+    this.armR.rotation.set(0, 0, -0.08);
+    this.armL.scale.set(1, 1, 1);
+    this.armR.scale.set(1, 1, 1);
+    this.legL.rotation.x = 0;
+    this.legR.rotation.x = 0;
+    this.group.position.y = 0;
   }
 
   /** State-driven procedural animation with smooth blending between poses. */

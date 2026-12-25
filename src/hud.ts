@@ -157,6 +157,48 @@ export class HudManager {
     }
   }
 
+  private hideCue = document.getElementById("hiding-safety-cue");
+  private eyesCue = document.getElementById("eyes-safety-cue");
+  private watchReadout = document.getElementById("watch-readout");
+  private watchCanvas = document.getElementById("watch-readout-canvas") as HTMLCanvasElement | null;
+  private watchHint = document.getElementById("watch-readout-hint");
+  private killStrobe = document.getElementById("kill-strobe");
+
+  /** Safety cue while hiding: "danger" | "safe" | null. */
+  public setHidingCue(kind: "danger" | "safe" | null, text = ""): void {
+    this.applyCue(this.hideCue, kind, text);
+  }
+
+  /** Safety cue while eyes are closed. */
+  public setEyesCue(kind: "danger" | "safe" | null, text = ""): void {
+    this.applyCue(this.eyesCue, kind, text);
+  }
+
+  private applyCue(el: HTMLElement | null, kind: "danger" | "safe" | null, text: string): void {
+    if (!el) return;
+    el.classList.toggle("show", kind !== null);
+    el.classList.toggle("danger", kind === "danger");
+    el.classList.toggle("safe", kind === "safe");
+    if (kind !== null && el.textContent !== text) el.textContent = text;
+  }
+
+  public setWatchRaised(raised: boolean, touch: boolean): void {
+    this.watchReadout?.classList.toggle("raised", raised);
+    document.getElementById("touch-btn-watch")?.classList.toggle("active", raised);
+    if (this.watchHint) this.watchHint.textContent = touch ? "TAP WATCH TO LOWER" : "TAB / Q TO LOWER";
+  }
+
+  public getWatchCanvas(): HTMLCanvasElement | null {
+    return this.watchCanvas;
+  }
+
+  public setKillStrobe(kind: "white" | "red" | "black" | null): void {
+    const el = this.killStrobe;
+    if (!el) return;
+    el.classList.remove("white", "red", "black");
+    if (kind) el.classList.add(kind);
+  }
+
   public setWhisper(text: string | null): void {
     if (!text) {
       this.whisperBanner.classList.remove("active");

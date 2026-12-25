@@ -42,7 +42,7 @@ export class SmileyGame {
   private menuPadPrev: MenuPadState | null = null;
   private pauseChoice = 0; // 0 = Resume, 1 = Restart
   private controllerInUse = false;
-  private mode: "title" | "playing" | "paused" | "falling" | "ended" = "title";
+  private mode: "title" | "playing" | "paused" | "falling" | "killcam" | "ended" = "title";
   private clock = new THREE.Clock();
   private totalTime = 0;
   private elapsedRun = 0;
@@ -104,6 +104,35 @@ export class SmileyGame {
   private eyesVoiceCooldown = 0;
   private pendingLine: { line: VoiceLine; reason: string; ttl: number; force: boolean } | null = null;
   private hidingBlend = 0;
+
+  // Heart-rate watch
+  private watchGroup: THREE.Group = new THREE.Group();
+  private watchRaised = false;
+  private watchBlend = 0;
+  private watchFaceCanvas: HTMLCanvasElement = document.createElement("canvas");
+  private watchFaceTex: THREE.CanvasTexture | null = null;
+  private watchDrawTimer = 0;
+  private bpm = 70;
+  private ecgPhase = 0;
+  private heartLevel: "calm" | "uneasy" | "danger" = "calm";
+
+  // Safe / danger state (shared by the cues and the watch)
+  private hideThreat = false;
+  private eyesThreat = false;
+  private eyesWereClosed = false;
+  private hideCueWasSafe: boolean | null = null;
+  private eyesCueWasSafe: boolean | null = null;
+
+  // Jumpscare kill sequence
+  private killTimer = 0;
+  private killDuration = 1.25;
+  private killVariant: "catch" | "ambush" | "eyes" = "catch";
+  private killEnding: GameStats["ending"] = "caught";
+  private killAnchor = new THREE.Vector3();
+  private killYaw = 0;
+  private killPitch = 0;
+  private killLight: THREE.PointLight | null = null;
+  public killLog: { variant: string; started: number; ended: number | null }[] = [];
   public voiceEvents: { reason: string; take: number; t: number }[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
@@ -154,6 +183,14 @@ export class SmileyGame {
     this.weaponGroup = new THREE.Group();
     this.weaponGroup.position.set(0.36, -0.32, -0.58);
     this.camera.add(this.weaponGroup);
+
+    // First-person left-wrist heart-rate watch (bottom-left, raised on demand)
+    this.buildWatch();
+    this.camera.add(this.watchGroup);
+
+    this.killLight = new THREE.PointLight(0xff2020, 0, 6, 1.2);
+    this.killLight.position.set(0, 0, -0.8);
+    this.camera.add(this.killLight);
 
     this.textures = createProceduralTextures();
     this.world = buildWorld(this.scene, this.textures);
@@ -348,6 +385,23 @@ export class SmileyGame {
     });
 
     this.smiley.reset();
+    this.smiley.clearKillPose();
+    this.watchRaised = false;
+    this.watchBlend = 0;
+    this.watchGroup.visible = false;
+    this.hud.setWatchRaised(false, this.input.isTouchEnabled());
+    this.bpm = 70;
+    this.heartLevel = "calm";
+    this.hideThreat = false;
+    this.eyesThreat = false;
+    this.eyesWereClosed = false;
+    this.hideCueWasSafe = null;
+    this.eyesCueWasSafe = null;
+    this.hud.setHidingCue(null);
+    this.hud.setEyesCue(null);
+    this.hud.setKillStrobe(null);
+    if (this.killLight) this.killLight.intensity = 0;
+    this.weaponGroup.visible = true;
     this.rebuildWeaponModel();
     this.hud.renderClues(0, this.world.clues.length);
     this.hud.renderWeapons([], null);
@@ -490,7 +544,7 @@ export class SmileyGame {
     }
   }
 
-  private damagePlayer(amount: number, cause: "caught" | "ambush" | "eyes"): void {
+  private damagePlayer(amount: number, cause: "caught" | "ambush" | "eyes", fromSmiley = true): void {
     this.hp = Math.max(0, this.hp - amount);
     // Survived his lunge: he almost got you.
     if (cause === "caught" && this.hp > 0) this.speakEscape("survived-smiley-lunge");
@@ -498,7 +552,11 @@ export class SmileyGame {
     this.audio.playThud(true);
     this.addShake(cause === "ambush" ? 0.16 : 0.09);
     if (this.hp <= 0) {
-      this.endRun(cause);
+      if (fromSmiley && this.mode === "playing") {
+        this.startKillSequence(cause === "ambush" ? "ambush" : cause === "eyes" ? "eyes" : "catch", cause);
+      } else {
+        this.endRun(cause);
+      }
     }
   }
 
@@ -507,7 +565,7 @@ export class SmileyGame {
     this.world.mimic.exposed = true;
     this.world.mimic.active = false;
     this.world.mimic.mesh.visible = false;
-    this.smiley.pos.set(this.world.mimic.x, 0, this.world.mimic.z);
+    this.smiley.spawnAt(this.world.mimic.x, this.world.mimic.z);
     this.smiley.takeDamage(20, 1.8, this.playerPos);
     this.smileyHits++;
     this.audio.playAmbushScreech();
@@ -682,14 +740,21 @@ export class SmileyGame {
     if (!blocked(this.playerPos.x, nextZ)) this.playerPos.z = nextZ;
   }
 
+  /**
+   * "Don't open your eyes" event. Opening your eyes (or moving) is only lethal when
+   * Smiley is right in your face (<= 2.4 m). From further away it is just tension.
+   */
   private updateEyesEvent(dt: number, closeEyesHeld: boolean, moving: boolean, smileyDist: number): void {
-    if (this.activeHidingSpot || this.smiley.state === "defeated") {
+    if (this.activeHidingSpot || this.smiley.state === "defeated" || !this.smiley.spawned) {
       if (this.eyesEventPhase !== "idle") {
         this.eyesEventPhase = "idle";
         this.hud.setWhisper(null);
       }
       return;
     }
+    // Lethal only when he is right in your face AND you are looking straight at him.
+    const inFace = smileyDist <= SmileyGame.FACE_KILL_DIST && this.facingSmiley();
+    const closeBody = smileyDist <= SmileyGame.FACE_KILL_DIST;
 
     if (this.eyesEventPhase === "idle") {
       if (smileyDist < 18) {
@@ -708,28 +773,43 @@ export class SmileyGame {
         this.eyesEventPhase = "hold";
         this.eyesEventTimer = 3.0;
         this.hud.setWhisper(null);
-        // Eyes closed, Smiley close by: he coaxes you to look.
-        // The close-eyes edge in updateVoiceTriggers speaks "Open... open your eyes."
         this.eyesVoiceSpoken = true;
       } else if (this.eyesEventTimer <= 0) {
         this.eyesEventPhase = "idle";
         this.eyesEventCooldown = 28;
         this.hud.setWhisper(null);
-        this.audio.playAmbushScreech();
-        this.hud.triggerAmbushOverlay("YOU OPENED YOUR EYES!", 950);
-        this.damagePlayer(55, "eyes");
+        if (inFace) {
+          this.audio.playAmbushScreech();
+          this.hud.triggerAmbushOverlay("YOU OPENED YOUR EYES!", 950);
+          this.damagePlayer(55, "eyes");
+        } else {
+          // He's not in your face: looking is safe, just unnerving.
+          this.addShake(0.04);
+          this.hud.toast("You kept your eyes open... he's watching from the dark, but he's not close enough to reach you.");
+        }
       }
     } else if (this.eyesEventPhase === "hold") {
       if (!closeEyesHeld || moving) {
+        const opened = !closeEyesHeld;
         this.eyesEventPhase = "idle";
         this.eyesEventCooldown = 26;
-        this.audio.playAmbushScreech();
-        this.hud.triggerAmbushOverlay("DON'T MOVE OR LOOK!", 950);
-        this.damagePlayer(55, "eyes");
+        // Opened eyes: deadly only if he's in your face and you're looking at him.
+        // Moved with eyes still shut: deadly only if he's right on top of you.
+        if (opened ? inFace : closeBody) {
+          this.audio.playAmbushScreech();
+          this.hud.triggerAmbushOverlay("DON'T MOVE OR LOOK!", 950);
+          this.damagePlayer(55, "eyes");
+        } else {
+          this.addShake(0.03);
+          this.hud.toast(
+            opened
+              ? "You opened your eyes... he's somewhere out there, but not in your face. You're okay."
+              : "You moved... he heard you, but he's not close enough to reach you."
+          );
+        }
         return;
       }
       this.eyesEventTimer -= dt;
-      this.hud.setEyesClosed(true, `Hold still... ${Math.max(0, this.eyesEventTimer).toFixed(1)}s`);
       if (this.eyesEventTimer <= 0) {
         this.eyesEventPhase = "idle";
         this.eyesEventCooldown = 34;
@@ -759,7 +839,7 @@ export class SmileyGame {
         trap.lungeTimer = 0.55;
         this.audio.playAmbushScreech();
         this.hud.toast("A long furry arm lunged from the dark Clinic doorway!", true);
-        this.damagePlayer(28, "caught");
+        this.damagePlayer(28, "caught", false);
       }
     } else {
       trap.lingerTime = Math.max(0, trap.lingerTime - dt * 1.5);
@@ -774,6 +854,8 @@ export class SmileyGame {
       this.setPaused(true);
       return;
     }
+    if (inp.watchPressed) this.toggleWatch();
+
     if (inp.mutePressed) {
       const muted = this.audio.toggleMute();
       const btn = document.getElementById("btn-mute");
@@ -806,11 +888,19 @@ export class SmileyGame {
         this.smiley.triggerLunge();
         this.speakLine("i-see-you", "ambush-saw-you-hide", { force: true });
         const spot = this.activeHidingSpot;
-        this.activeHidingSpot = null;
-        this.hud.setHiding(false);
-        this.playerPos.copy(spot.exitPos);
+        // A lethal ambush keeps you under the bed for the crawl-in kill sequence.
+        if (this.hp - 65 > 0) {
+          this.activeHidingSpot = null;
+          this.hud.setHiding(false);
+          this.playerPos.copy(spot.exitPos);
+        }
         this.smiley.pos.set(spot.exitPos.x + 1.1, 0, spot.exitPos.z);
         this.damagePlayer(65, "ambush");
+        if (this.mode === "playing" && this.activeHidingSpot) {
+          this.activeHidingSpot = null;
+          this.hud.setHiding(false);
+          this.playerPos.copy(spot.exitPos);
+        }
         if (this.mode !== "playing") return;
       }
     }
@@ -896,6 +986,7 @@ export class SmileyGame {
               const found = this.world.clues.filter((x) => x.collected).length;
               this.hud.renderClues(found, this.world.clues.length);
               this.hud.toast("Clue " + found + "/4: " + c.name + " — " + c.lore);
+              if (found === 1 && !this.smiley.spawned) this.spawnSmileyAfterFirstClue();
             },
           });
         }
@@ -1049,6 +1140,7 @@ export class SmileyGame {
     }
 
     this.updateVoiceTriggers(dt, inp.closeEyes, sRes.distToPlayer, sRes.canSeePlayer);
+    this.updateThreatAndCues(dt, inp.closeEyes || this.eyesEventPhase === "hold");
 
     // Smooth camera crouch/duck when sliding under the bed or entering/exiting hiding spots
     const targetCamY = this.playerPos.y;
@@ -1107,6 +1199,424 @@ export class SmileyGame {
     );
   }
 
+  private static readonly FACE_KILL_DIST = 2.4;
+
+  /** True when the camera is aimed at Smiley (within ~57 degrees horizontally). */
+  private facingSmiley(): boolean {
+    const dx = this.smiley.pos.x - this.playerPos.x;
+    const dz = this.smiley.pos.z - this.playerPos.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.001) return true;
+    const fx = -Math.sin(this.yaw);
+    const fz = -Math.cos(this.yaw);
+    return (dx / len) * fx + (dz / len) * fz > 0.55;
+  }
+
+  /** Smiley enters the house after the first clue, far away from the player (another room / corridor). */
+  private spawnSmileyAfterFirstClue(): void {
+    const spots: [number, number][] = [
+      [0, -13],
+      [0, 0],
+      [0, 12.5],
+      [-8, 12.5],
+      [-12, -9.5],
+      [12, 9.6],
+      [12, -10],
+      [19, -14],
+      [20, 14],
+      [-18, -14],
+      [17, 3],
+      [-18.5, 15],
+    ];
+    const insideWall = (x: number, z: number) =>
+      this.world.colliders.some(
+        (c) => c.tag !== "barrier" && x + 0.5 > c.minX && x - 0.5 < c.maxX && z + 0.5 > c.minZ && z - 0.5 < c.maxZ
+      );
+    let best: [number, number] | null = null;
+    let bestScore = Infinity;
+    let farthest: [number, number] = spots[0];
+    let farthestD = -1;
+    for (const sp of spots) {
+      if (insideWall(sp[0], sp[1])) continue;
+      const d = Math.hypot(sp[0] - this.playerPos.x, sp[1] - this.playerPos.z);
+      if (d > farthestD) {
+        farthestD = d;
+        farthest = sp;
+      }
+      if (d < 16) continue;
+      // Prefer a fair distance of about 17-22 m rather than the very far corner.
+      const score = d <= 23 ? Math.abs(d - 19) : 10 + (d - 23);
+      if (score < bestScore) {
+        bestScore = score;
+        best = sp;
+      }
+    }
+    const pick = best ?? farthest;
+    this.smiley.spawnAt(pick[0], pick[1]);
+    this.audio.playDreadSwell();
+    this.hud.toast("Something just entered the house...", true);
+    this.spawnInfo = { x: pick[0], z: pick[1], dist: Math.hypot(pick[0] - this.playerPos.x, pick[1] - this.playerPos.z) };
+  }
+  public spawnInfo: { x: number; z: number; dist: number } | null = null;
+
+  private toggleWatch(): void {
+    this.watchRaised = !this.watchRaised;
+    this.audio.playWatchBeep();
+    document.body.classList.toggle("touch-ui", this.input.isTouchEnabled());
+    this.hud.setWatchRaised(this.watchRaised, this.input.isTouchEnabled());
+  }
+
+  /**
+   * Shared threat model. While hiding: danger if Smiley is within 13 m (or actively
+   * searching / chasing within 16 m); safe again only once he is beyond 14 m.
+   * While eyes are closed: danger if he is right near you (<= 4.5 m) or the
+   * "open your eyes" event is running with him within 6 m.
+   */
+  private updateThreatAndCues(dt: number, eyesClosed: boolean): void {
+    const spawned = this.smiley.spawned && this.smiley.state !== "defeated";
+    const d = spawned ? this.smileyDist() : 999;
+    const st = this.smiley.state;
+    const hiding = Boolean(this.activeHidingSpot);
+
+    if (hiding && spawned) {
+      const hunting = (st === "search" || st === "chase") && d <= 16;
+      if (this.spottedAmbushTimer > 0 || d <= 13 || hunting) this.hideThreat = true;
+      else if (d > 14 && !hunting) this.hideThreat = false;
+    } else {
+      this.hideThreat = false;
+    }
+
+    if (eyesClosed && spawned && !hiding) {
+      const eventNear = this.eyesEventPhase !== "idle" && d <= 6;
+      if (d <= 4.5 || eventNear || (st === "chase" && d <= 6)) this.eyesThreat = true;
+      else if (d > 5.2 && !eventNear) this.eyesThreat = false;
+    } else {
+      this.eyesThreat = false;
+    }
+
+    if (hiding) {
+      const safe = !this.hideThreat;
+      if (this.hideCueWasSafe === false && safe) this.audio.playRelief();
+      this.hideCueWasSafe = safe;
+      const touch = this.input.isTouchEnabled();
+      this.hud.setHidingCue(
+        safe ? "safe" : "danger",
+        safe
+          ? touch
+            ? "SAFE — Coast is clear (tap EXIT to come out)"
+            : "SAFE — Coast is clear (press E / EXIT to come out)"
+          : "DANGER — Stay hidden (he's close)"
+      );
+    } else {
+      this.hideCueWasSafe = null;
+      this.hud.setHidingCue(null);
+    }
+
+    if (eyesClosed && !hiding) {
+      const safe = !this.eyesThreat;
+      if (this.eyesCueWasSafe === false && safe) this.audio.playRelief();
+      this.eyesCueWasSafe = safe;
+      this.hud.setEyesCue(
+        safe ? "safe" : "danger",
+        safe ? "SAFE — You can open your eyes now" : "Don't open them yet... he's right there"
+      );
+    } else {
+      this.eyesCueWasSafe = null;
+      this.hud.setEyesCue(null);
+    }
+    this.eyesWereClosed = eyesClosed;
+
+    this.updateHeartRate(dt, spawned, d, hiding, eyesClosed);
+  }
+
+  private updateHeartRate(dt: number, spawned: boolean, d: number, hiding: boolean, eyesClosed: boolean): void {
+    let level: "calm" | "uneasy" | "danger" = "calm";
+    let target = 70;
+    if (hiding) {
+      if (this.hideThreat) {
+        level = "danger";
+        target = 150 + Math.max(0, 13 - Math.min(d, 13)) * 2.1;
+      } else {
+        level = "calm";
+        target = 74;
+      }
+    } else if (eyesClosed) {
+      if (this.eyesThreat) {
+        level = "danger";
+        target = 148 + Math.max(0, 5 - Math.min(d, 5)) * 5;
+      } else {
+        // Safe to open your eyes: the watch agrees with the SAFE cue.
+        level = "calm";
+        target = 74;
+      }
+    } else if (spawned) {
+      const chasing = this.smiley.state === "chase";
+      if (d <= 5 || (chasing && d <= 9)) {
+        level = "danger";
+        target = 142 + Math.max(0, 9 - Math.min(d, 9)) * 4;
+      } else if (d <= 13 || chasing) {
+        level = "uneasy";
+        target = 96 + Math.max(0, 13 - Math.min(d, 13)) * 3.2;
+      } else {
+        level = "calm";
+        target = 72;
+      }
+    }
+    target = Math.min(178, target);
+    this.bpm += (target - this.bpm) * Math.min(1, dt * 3.0);
+    this.heartLevel = level;
+    this.ecgPhase = (this.ecgPhase + dt * (this.bpm / 60)) % 1;
+
+    const want = this.watchRaised ? 1 : 0;
+    this.watchBlend += (want - this.watchBlend) * Math.min(1, dt * 9);
+    if (Math.abs(want - this.watchBlend) < 0.002) this.watchBlend = want;
+    const b = this.watchBlend;
+    this.watchGroup.visible = b > 0.01;
+    const ease = 1 - Math.pow(1 - b, 2);
+    this.watchGroup.position.set(-0.3 + (1 - ease) * -0.05, -0.78 + ease * 0.5, -0.62 + (1 - ease) * 0.1);
+    this.watchGroup.rotation.set(0.55 + ease * 0.62, 0.18, 0.12 - ease * 0.1);
+    if (level === "danger") {
+      this.watchGroup.position.x += Math.sin(this.totalTime * 38) * 0.003;
+      this.watchGroup.position.y += Math.cos(this.totalTime * 41) * 0.003;
+    }
+
+    this.watchDrawTimer -= dt;
+    if (this.watchDrawTimer <= 0 && (b > 0.01 || this.watchRaised)) {
+      this.watchDrawTimer = 1 / 30;
+      this.drawWatch();
+    }
+  }
+
+  private buildWatch(): void {
+    const g = this.watchGroup;
+    const skin = new THREE.MeshLambertMaterial({ color: 0xc9a084 });
+    const sleeve = new THREE.MeshLambertMaterial({ color: 0x2b3446 });
+    const strapMat = new THREE.MeshLambertMaterial({ color: 0x0d0f14 });
+    const caseMat = new THREE.MeshLambertMaterial({ color: 0x1c1f26 });
+
+    const forearm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.085, 0.46), sleeve);
+    forearm.position.set(0, -0.02, 0.3);
+    const wrist = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.07, 0.1), skin);
+    wrist.position.set(0, 0, 0.05);
+    const hand = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.06, 0.14), skin);
+    hand.position.set(0, 0.005, -0.08);
+    const fingers = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.055, 0.06), skin);
+    fingers.position.set(0, 0.0, -0.17);
+    const strap = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.085, 0.075), strapMat);
+    strap.position.set(0, 0, 0.03);
+    const caseMesh = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.022, 0.085), caseMat);
+    caseMesh.position.set(0, 0.05, 0.03);
+
+    this.watchFaceCanvas.width = 256;
+    this.watchFaceCanvas.height = 160;
+    this.watchFaceTex = new THREE.CanvasTexture(this.watchFaceCanvas);
+    this.watchFaceTex.colorSpace = THREE.SRGBColorSpace;
+    const screen = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.1, 0.064),
+      new THREE.MeshBasicMaterial({ map: this.watchFaceTex })
+    );
+    screen.rotation.x = -Math.PI / 2;
+    screen.position.set(0, 0.062, 0.03);
+    g.add(forearm, wrist, hand, fingers, strap, caseMesh, screen);
+    g.visible = false;
+  }
+
+  /** Draws the watch face (BPM, status, scrolling ECG) to both the 3D screen and the readable overlay. */
+  private drawWatch(): void {
+    const colors = { calm: "#34d399", uneasy: "#fbbf24", danger: "#f87171" } as const;
+    const labels = { calm: "CALM", uneasy: "UNEASY", danger: "DANGER" } as const;
+    const col = colors[this.heartLevel];
+    const bpm = Math.round(this.bpm);
+    const pulse = this.heartLevel === "danger" ? 0.75 + 0.25 * Math.sin(this.totalTime * (this.bpm / 60) * Math.PI * 2) : 1;
+
+    const paint = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#07090d";
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "rgba(255,255,255,0.16)";
+      ctx.lineWidth = Math.max(2, w * 0.012);
+      ctx.strokeRect(ctx.lineWidth / 2, ctx.lineWidth / 2, w - ctx.lineWidth, h - ctx.lineWidth);
+      ctx.strokeStyle = "rgba(255,255,255,0.06)";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < w; x += w / 12) {
+        ctx.beginPath();
+        ctx.moveTo(x, h * 0.42);
+        ctx.lineTo(x, h * 0.95);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "rgba(200,210,220,0.75)";
+      ctx.font = "600 " + Math.round(h * 0.1) + "px monospace";
+      ctx.textAlign = "left";
+      ctx.fillText("\u2665 HEART RATE", w * 0.06, h * 0.15);
+
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = col;
+      ctx.shadowColor = col;
+      ctx.shadowBlur = h * 0.08;
+      ctx.font = "800 " + Math.round(h * 0.3) + "px monospace";
+      ctx.fillText(String(bpm), w * 0.06, h * 0.42);
+      ctx.restore();
+      const numW = ctx.measureText(String(bpm)).width;
+      ctx.fillStyle = "rgba(220,225,230,0.8)";
+      ctx.font = "600 " + Math.round(h * 0.1) + "px monospace";
+      ctx.fillText("BPM", w * 0.08 + numW, h * 0.41);
+
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = col;
+      ctx.textAlign = "right";
+      ctx.font = "800 " + Math.round(h * 0.15) + "px monospace";
+      ctx.fillText(labels[this.heartLevel], w * 0.94, h * 0.17);
+      ctx.restore();
+
+      const top = h * 0.5;
+      const base = h * 0.76;
+      const amp = h * 0.22;
+      const ecg = (ph: number) => {
+        const g = (c: number, wdt: number, a: number) => a * Math.exp(-Math.pow((ph - c) / wdt, 2));
+        return g(0.18, 0.035, 0.18) - g(0.36, 0.012, 0.12) + g(0.4, 0.014, 1.0) - g(0.44, 0.014, 0.28) + g(0.62, 0.05, 0.3);
+      };
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(w * 0.04, top, w * 0.92, h * 0.46);
+      ctx.clip();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(2, h * 0.018);
+      ctx.shadowColor = col;
+      ctx.shadowBlur = h * 0.06;
+      ctx.beginPath();
+      const beatsAcross = 2.2;
+      for (let i = 0; i <= 120; i++) {
+        const x = w * 0.04 + (i / 120) * w * 0.92;
+        const ph = (((i / 120) * beatsAcross - this.ecgPhase * beatsAcross) % 1 + 1) % 1;
+        const y = base - ecg(ph) * amp;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const fctx = this.watchFaceCanvas.getContext("2d");
+    if (fctx) {
+      paint(fctx, this.watchFaceCanvas.width, this.watchFaceCanvas.height);
+      if (this.watchFaceTex) this.watchFaceTex.needsUpdate = true;
+    }
+    const overlay = this.hud.getWatchCanvas();
+    const octx = overlay?.getContext("2d");
+    if (overlay && octx) paint(octx, overlay.width, overlay.height);
+  }
+
+  // ------------------------------------------------------------------ kill sequence
+  private startKillSequence(variant: "catch" | "ambush" | "eyes", ending: GameStats["ending"]): void {
+    this.mode = "killcam";
+    this.killVariant = variant;
+    this.killEnding = ending;
+    this.killTimer = 0;
+    this.killDuration = variant === "ambush" ? 1.35 : 1.25;
+    this.killLog.push({ variant, started: this.totalTime, ended: null });
+
+    this.input.active = false;
+    this.input.syncTouchVisibility();
+    this.weaponGroup.visible = false;
+    this.watchRaised = false;
+    this.watchBlend = 0;
+    this.watchGroup.visible = false;
+    this.hud.setWatchRaised(false, this.input.isTouchEnabled());
+    this.hud.setEyesClosed(false);
+    this.hud.setHiding(false);
+    this.hud.setHidingCue(null);
+    this.hud.setEyesCue(null);
+    this.hud.setWhisper(null);
+    this.hud.setPrompt(null);
+    this.hud.showVoiceSubtitle(null);
+    this.audio.stopVoice();
+
+    if (variant === "ambush" && this.activeHidingSpot) {
+      this.playerPos.copy(this.activeHidingSpot.hidePos);
+      this.camY = this.activeHidingSpot.hidePos.y;
+    }
+    this.activeHidingSpot = null;
+    this.killAnchor.copy(this.camera.position);
+    if (variant === "ambush") this.killAnchor.y = Math.min(this.killAnchor.y, this.camY);
+    this.killYaw = this.yaw;
+    this.killPitch = variant === "ambush" ? 0 : this.pitch * 0.3;
+
+    if (!this.smiley.spawned) this.smiley.spawnAt(this.playerPos.x, this.playerPos.z - 1);
+    this.smiley.group.visible = true;
+
+    this.audio.playKillImpact();
+    if (variant === "catch") this.audio.playChaseChuckle({ distance: 0.5, pan: 0 });
+    else
+      this.audio.playVoiceLine("i-see-you", {
+        distance: 0.5,
+        pan: 0,
+        reason: "kill-" + variant,
+        force: true,
+      });
+    this.hud.flashDamage();
+  }
+
+  private stepKillcam(dt: number): void {
+    this.killTimer += dt;
+    const t = this.killTimer;
+    const dur = this.killDuration;
+    const v = this.killVariant;
+
+    const snap = Math.min(1, t / 0.18);
+    const fwdX = -Math.sin(this.killYaw);
+    const fwdZ = -Math.cos(this.killYaw);
+
+    const startD = v === "eyes" ? 2.3 : 2.7;
+    const endD = v === "ambush" ? 1.9 : 1.75;
+    const surge = Math.min(1, t / (dur * 0.75));
+    const dist = startD + (endD - startD) * (1 - Math.pow(1 - surge, 2));
+
+    const faceHeight = v === "ambush" ? 1.15 : 2.1;
+    const targetFaceY = this.killAnchor.y + (v === "ambush" ? 0.02 : -0.02);
+    this.smiley.group.position.set(
+      this.killAnchor.x + fwdX * dist,
+      targetFaceY - faceHeight,
+      this.killAnchor.z + fwdZ * dist
+    );
+    this.smiley.group.rotation.y = Math.atan2(-fwdX, -fwdZ);
+    this.smiley.poseKill(t, v);
+
+    const shakeAmt = t > 0.15 ? 0.05 + 0.05 * Math.min(1, t / dur) : 0.01;
+    const sx = (Math.sin(t * 83) * 0.6 + Math.sin(t * 131) * 0.4) * shakeAmt;
+    const sy = (Math.sin(t * 97 + 0.7) * 0.6 + Math.sin(t * 61) * 0.4) * shakeAmt;
+    const manic = t > 0.2 ? Math.sin(t * 43) * 0.12 + Math.sin(t * 29) * 0.05 : 0;
+
+    this.camera.position.set(this.killAnchor.x + sx * 0.6, this.killAnchor.y + sy * 0.6, this.killAnchor.z);
+    this.camera.rotation.order = "YXZ";
+    this.camera.rotation.y = this.killYaw + sx * 0.5;
+    const faceY = this.smiley.group.position.y + faceHeight;
+    const lookPitch = Math.atan2(faceY - this.killAnchor.y, dist);
+    this.camera.rotation.x = this.killPitch + (lookPitch - this.killPitch) * snap + sy * 0.5;
+    this.camera.rotation.z = manic + (v === "eyes" ? 0.25 * snap : 0);
+
+    if (this.killLight) {
+      const phase = Math.floor(t * 14) % 3;
+      this.killLight.color.setHex(phase === 0 ? 0xffffff : 0xff1a1a);
+      this.killLight.intensity = t < dur - 0.12 ? (phase === 2 ? 0.4 : 3.2) : 0;
+    }
+    const strobePhase = Math.floor(t * 12) % 4;
+    if (t > dur - 0.1) this.hud.setKillStrobe("black");
+    else this.hud.setKillStrobe(strobePhase === 0 ? "white" : strobePhase === 2 ? "red" : null);
+
+    if (t >= dur) {
+      const last = this.killLog[this.killLog.length - 1];
+      if (last) last.ended = this.totalTime;
+      this.hud.setKillStrobe(null);
+      if (this.killLight) this.killLight.intensity = 0;
+      this.camera.rotation.z = 0;
+      this.smiley.clearKillPose();
+      this.smiley.group.position.set(this.smiley.pos.x, 0, this.smiley.pos.z);
+      this.endRun(this.killEnding);
+    }
+  }
+
   private addShake(amount: number): void {
     this.shakeAmp = Math.min(0.25, Math.max(this.shakeAmp, amount));
   }
@@ -1163,7 +1673,7 @@ export class SmileyGame {
 
   private updateVoiceTriggers(dt: number, closeEyes: boolean, smileyDist: number, canSee: boolean): void {
     const state = this.smiley.state;
-    const alive = state !== "defeated";
+    const alive = state !== "defeated" && this.smiley.spawned;
     this.spotVoiceCooldown = Math.max(0, this.spotVoiceCooldown - dt);
     this.hitVoiceCooldown = Math.max(0, this.hitVoiceCooldown - dt);
     this.escapeVoiceCooldown = Math.max(0, this.escapeVoiceCooldown - dt);
@@ -1533,6 +2043,8 @@ export class SmileyGame {
       }
     } else if (this.mode === "falling") {
       this.stepFalling(dt);
+    } else if (this.mode === "killcam") {
+      this.stepKillcam(dt);
     }
 
     this.renderer.render(this.scene, this.camera);

@@ -1,5 +1,5 @@
 /* Smiley: Nightmare Dimension — offline cache for iPhone Home Screen / web play */
-const CACHE = "smiley-nightmare-v4";
+const CACHE = "smiley-nightmare-v5";
 const PRECACHE = [
   "./",
   "./index.html",
