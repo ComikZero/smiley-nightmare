@@ -1,12 +1,41 @@
-// Procedural Web Audio API soundscape (zero external audio files needed)
+// Procedural Web Audio API soundscape + Smiley's recorded "Open your eyes" voice clips.
+export const VOICE_CLIPS = [
+  "./audio/open-your-eyes-1.mp3",
+  "./audio/open-your-eyes-2.mp3",
+  "./audio/open-your-eyes-3.mp3",
+];
+
+export interface VoicePlayInfo {
+  take: number; // 1..3
+  reason: string;
+  pan: number;
+  gain: number;
+  engine: "buffer" | "element" | "none";
+}
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private droneOsc: OscillatorNode | null = null;
   private droneGain: GainNode | null = null;
+  private droneOsc2: OscillatorNode | null = null;
   private muted = false;
   private heartbeatTimer = 0;
-  private stepTimer = 0;
+  private breathTimer = 2.5;
+  private ambientTimer = 5;
+  private noiseBuf: AudioBuffer | null = null;
+
+  // Voice
+  private voiceBuffers: (AudioBuffer | null)[] = [null, null, null];
+  private voiceElements: (HTMLAudioElement | null)[] = [null, null, null];
+  private voiceLoading = false;
+  private voiceLoaded = false;
+  private lastTake = -1;
+  private voiceBusyUntil = 0; // ctx time
+  private voiceCooldownUntil = 0; // ctx time
+  private currentVoice: { stop: () => void } | null = null;
+  public voiceLog: VoicePlayInfo[] = [];
+  public onVoiceStart: ((info: VoicePlayInfo) => void) | null = null;
 
   public unlock(): void {
     if (!this.ctx) {
@@ -17,11 +46,14 @@ export class SoundEngine {
       this.master.gain.value = this.muted ? 0 : 0.45;
       this.master.connect(this.ctx.destination);
 
-      // Subtle low dread drone
+      // Subtle low dread drone (two detuned voices for a slow beating pulse)
       this.droneOsc = this.ctx.createOscillator();
       this.droneGain = this.ctx.createGain();
       this.droneOsc.type = "sawtooth";
       this.droneOsc.frequency.value = 44;
+      this.droneOsc2 = this.ctx.createOscillator();
+      this.droneOsc2.type = "sine";
+      this.droneOsc2.frequency.value = 44.7;
 
       const filter = this.ctx.createBiquadFilter();
       filter.type = "lowpass";
@@ -29,13 +61,78 @@ export class SoundEngine {
 
       this.droneGain.gain.value = 0.06;
       this.droneOsc.connect(filter);
+      this.droneOsc2.connect(filter);
       filter.connect(this.droneGain);
       this.droneGain.connect(this.master);
       this.droneOsc.start();
+      this.droneOsc2.start();
+
+      // Shared noise buffer
+      const len = Math.floor(this.ctx.sampleRate * 1.5);
+      this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = this.noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
     }
-    if (this.ctx && this.ctx.state === "suspended") {
+    if (this.ctx && this.ctx.state !== "running") {
       this.ctx.resume().catch(() => {});
     }
+    // iOS: playing a (silent) media element inside the gesture unlocks HTMLAudio fallback too.
+    for (const el of this.voiceElements) {
+      if (el && !el.dataset.primed) {
+        el.dataset.primed = "1";
+        const v = el.volume;
+        el.volume = 0;
+        el.play().then(() => {
+          el.pause();
+          el.currentTime = 0;
+          el.volume = v;
+        }).catch(() => {
+          el.volume = v;
+        });
+      }
+    }
+    this.loadVoices();
+  }
+
+  private loadVoices(): void {
+    if (this.voiceLoading || this.voiceLoaded) return;
+    this.voiceLoading = true;
+    // Prepare HTMLAudio fallbacks up front (also used for priming on iOS).
+    VOICE_CLIPS.forEach((url, i) => {
+      try {
+        const el = new Audio(url);
+        el.preload = "auto";
+        this.voiceElements[i] = el;
+      } catch {
+        this.voiceElements[i] = null;
+      }
+    });
+    const ctx = this.ctx;
+    if (!ctx) return;
+    Promise.all(
+      VOICE_CLIPS.map(async (url, i) => {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          const data = await res.arrayBuffer();
+          const buf = await new Promise<AudioBuffer>((resolve, reject) => {
+            // callback form for older Safari
+            const p = ctx.decodeAudioData(data, resolve, reject);
+            if (p && typeof (p as Promise<AudioBuffer>).then === "function") (p as Promise<AudioBuffer>).then(resolve, reject);
+          });
+          this.voiceBuffers[i] = buf;
+        } catch {
+          this.voiceBuffers[i] = null;
+        }
+      })
+    ).then(() => {
+      this.voiceLoaded = true;
+      this.voiceLoading = false;
+    });
+  }
+
+  public voicesReady(): boolean {
+    return this.voiceBuffers.some((b) => b) || this.voiceElements.some((e) => e);
   }
 
   public isMuted(): boolean {
@@ -47,13 +144,107 @@ export class SoundEngine {
     if (this.master && this.ctx) {
       this.master.gain.setTargetAtTime(this.muted ? 0 : 0.45, this.ctx.currentTime, 0.04);
     }
+    if (this.muted) this.stopVoice();
     return this.muted;
   }
 
-  public updateAmbience(dt: number, smileyDist: number, moving: boolean, sprinting: boolean): void {
-    if (!this.ctx || !this.master || this.muted) return;
+  public stopVoice(): void {
+    if (this.currentVoice) {
+      try {
+        this.currentVoice.stop();
+      } catch {
+        /* ignore */
+      }
+      this.currentVoice = null;
+    }
+  }
 
-    const dread = Math.max(0, Math.min(1, 1 - (smileyDist - 3) / 17));
+  /**
+   * Play one of Smiley's "Open your eyes" takes.
+   * - never repeats the same take twice in a row
+   * - never overlaps another take; honours a cooldown after the previous line
+   * - distance gain + stereo pan from Smiley's direction relative to the player's view
+   * Returns the take number (1..3) if it started, otherwise 0.
+   */
+  public playOpenYourEyes(opts: { distance: number; pan: number; reason: string; force?: boolean }): number {
+    const now = this.ctx ? this.ctx.currentTime : performance.now() / 1000;
+    if (!opts.force && (now < this.voiceBusyUntil || now < this.voiceCooldownUntil)) return 0;
+
+    const candidates = [0, 1, 2].filter((i) => i !== this.lastTake);
+    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+    this.lastTake = pick;
+
+    const dist = Math.max(0, opts.distance);
+    const gain = Math.max(0.28, Math.min(1, 1.05 - dist / 16));
+    const pan = Math.max(-1, Math.min(1, opts.pan)) * 0.8;
+
+    let duration = 3.0;
+    let engine: VoicePlayInfo["engine"] = "none";
+    this.stopVoice();
+
+    const buf = this.voiceBuffers[pick];
+    if (this.ctx && this.master && buf) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const g = this.ctx.createGain();
+      g.gain.value = this.muted ? 0 : gain * 1.35;
+      let tail: AudioNode = g;
+      src.connect(g);
+      if (typeof this.ctx.createStereoPanner === "function") {
+        const p = this.ctx.createStereoPanner();
+        p.pan.value = pan;
+        g.connect(p);
+        tail = p;
+      }
+      tail.connect(this.master);
+      src.start();
+      duration = buf.duration;
+      engine = "buffer";
+      this.currentVoice = { stop: () => src.stop() };
+      src.onended = () => {
+        if (this.currentVoice && engine === "buffer") this.currentVoice = null;
+      };
+    } else {
+      const el = this.voiceElements[pick];
+      if (el) {
+        try {
+          el.pause();
+          el.currentTime = 0;
+        } catch {
+          /* ignore */
+        }
+        el.volume = this.muted ? 0 : Math.min(1, gain);
+        el.play().catch(() => {});
+        duration = isFinite(el.duration) && el.duration > 0 ? el.duration : 3.0;
+        engine = "element";
+        this.currentVoice = { stop: () => el.pause() };
+      }
+    }
+
+    this.voiceBusyUntil = now + duration + 0.15;
+    this.voiceCooldownUntil = now + duration + 3.2;
+    const info: VoicePlayInfo = { take: pick + 1, reason: opts.reason, pan: +pan.toFixed(2), gain: +gain.toFixed(2), engine };
+    this.voiceLog.push(info);
+    if (this.voiceLog.length > 50) this.voiceLog.shift();
+    this.onVoiceStart?.(info);
+    return pick + 1;
+  }
+
+  public updateAmbience(
+    dt: number,
+    smileyDist: number,
+    moving: boolean,
+    sprinting: boolean,
+    extra?: { hiding?: boolean; eyesClosed?: boolean }
+  ): void {
+    if (!this.ctx || !this.master || this.muted) return;
+    const hiding = Boolean(extra?.hiding);
+    const eyesClosed = Boolean(extra?.eyesClosed);
+
+    let dread = Math.max(0, Math.min(1, 1 - (smileyDist - 3) / 17));
+    if (hiding && smileyDist < 12) dread = Math.min(1, dread + 0.3);
+    if (eyesClosed) dread = Math.min(1, dread + 0.15);
+
     if (this.droneGain && this.droneOsc) {
       this.droneGain.gain.setTargetAtTime(0.05 + dread * 0.16, this.ctx.currentTime, 0.15);
       this.droneOsc.frequency.setTargetAtTime(42 + dread * 24, this.ctx.currentTime, 0.15);
@@ -62,22 +253,78 @@ export class SoundEngine {
     if (dread > 0.15) {
       this.heartbeatTimer -= dt;
       if (this.heartbeatTimer <= 0) {
-        this.playHeartbeat(0.18 + dread * 0.5);
-        this.heartbeatTimer = Math.max(0.32, 1.05 - dread * 0.7);
+        this.playHeartbeat(0.18 + dread * 0.55);
+        this.heartbeatTimer = Math.max(0.3, 1.05 - dread * 0.72);
       }
     }
 
-    if (moving) {
-      this.stepTimer -= dt;
-      if (this.stepTimer <= 0) {
-        this.playFootstep(sprinting ? 0.16 : 0.09);
-        this.stepTimer = sprinting ? 0.3 : 0.48;
+    // Soft nervous breathing while eyes are closed or hiding
+    if (hiding || eyesClosed) {
+      this.breathTimer -= dt;
+      if (this.breathTimer <= 0) {
+        this.playBreath(0.08 + dread * 0.1, sprinting);
+        this.breathTimer = 2.6 + Math.random() * 0.9 - dread * 0.8;
       }
     } else {
-      this.stepTimer = 0.08;
+      this.breathTimer = Math.min(this.breathTimer, 1.2);
+    }
+
+    // Distant house creaks / knocks
+    this.ambientTimer -= dt;
+    if (this.ambientTimer <= 0) {
+      const r = Math.random();
+      if (r < 0.45) this.playCreak();
+      else if (r < 0.75) this.playKnock();
+      else this.playDistantGroan();
+      this.ambientTimer = 6 + Math.random() * 9;
     }
   }
 
+  // ---------------------------------------------------------------- helpers
+  private noise(duration: number, filterType: BiquadFilterType, freq: number, q: number, vol: number, when = 0, attack = 0.005, freqEnd?: number): void {
+    if (!this.ctx || !this.master || !this.noiseBuf) return;
+    const now = this.ctx.currentTime + when;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const f = this.ctx.createBiquadFilter();
+    f.type = filterType;
+    f.frequency.setValueAtTime(freq, now);
+    if (freqEnd) f.frequency.exponentialRampToValueAtTime(freqEnd, now + duration);
+    f.Q.value = q;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), now + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    src.connect(f);
+    f.connect(g);
+    g.connect(this.master);
+    src.start(now, Math.random() * 0.5);
+    src.stop(now + duration + 0.02);
+  }
+
+  private tone(type: OscillatorType, f0: number, f1: number, duration: number, vol: number, when = 0, attack = 0.004): void {
+    if (!this.ctx || !this.master) return;
+    const now = this.ctx.currentTime + when;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(f0, now);
+    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(Math.max(1, f1), now + duration);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), now + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(g);
+    g.connect(this.master);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  }
+
+  private ready(): boolean {
+    return Boolean(this.ctx && this.master && !this.muted);
+  }
+
+  // ---------------------------------------------------------------- ambience
   private playHeartbeat(volume: number): void {
     if (!this.ctx || !this.master) return;
     const now = this.ctx.currentTime;
@@ -96,154 +343,263 @@ export class SoundEngine {
     }
   }
 
-  private playFootstep(volume: number): void {
+  private playBreath(vol: number, fast: boolean): void {
+    const d = fast ? 0.45 : 0.8;
+    this.noise(d, "bandpass", 700, 1.2, vol, 0, d * 0.45, 1400); // inhale
+    this.noise(d * 1.1, "bandpass", 1200, 1.0, vol * 0.8, d + 0.08, d * 0.3, 500); // exhale
+  }
+
+  private playCreak(): void {
+    if (!this.ready()) return;
+    const base = 180 + Math.random() * 220;
+    const dur = 0.5 + Math.random() * 0.6;
     if (!this.ctx || !this.master) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = "triangle";
-    osc.frequency.setValueAtTime(95 + Math.random() * 25, now);
-    osc.frequency.exponentialRampToValueAtTime(36, now + 0.07);
-    gain.gain.setValueAtTime(volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-    osc.connect(gain);
-    gain.connect(this.master);
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(base, now);
+    // stepped pitch wobble like wood straining
+    const steps = 6;
+    for (let i = 1; i <= steps; i++) {
+      osc.frequency.linearRampToValueAtTime(base * (1 + (Math.random() - 0.4) * 0.25), now + (dur * i) / steps);
+    }
+    const f = this.ctx.createBiquadFilter();
+    f.type = "bandpass";
+    f.frequency.value = base * 3;
+    f.Q.value = 6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.07, now + dur * 0.3);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(f);
+    f.connect(g);
+    g.connect(this.master);
     osc.start(now);
-    osc.stop(now + 0.09);
+    osc.stop(now + dur + 0.02);
   }
 
+  private playKnock(): void {
+    if (!this.ready()) return;
+    const n = 2 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < n; i++) {
+      const t = i * (0.28 + Math.random() * 0.1);
+      this.tone("sine", 110, 55, 0.16, 0.16, t);
+      this.noise(0.08, "lowpass", 500, 0.8, 0.1, t);
+    }
+  }
+
+  private playDistantGroan(): void {
+    if (!this.ready()) return;
+    this.tone("sine", 70, 52, 2.2, 0.09, 0, 0.8);
+    this.tone("triangle", 141, 104, 2.0, 0.03, 0.1, 0.8);
+  }
+
+  // ---------------------------------------------------------------- player
+  /** Footstep synced to the walk/sprint bob. Alternating feet get slight variation. */
+  public playFootstep(sprinting: boolean, foot: number): void {
+    if (!this.ready()) return;
+    const v = (sprinting ? 0.2 : 0.1) * (0.85 + Math.random() * 0.3);
+    const pitch = foot % 2 === 0 ? 1 : 0.9;
+    this.tone("triangle", (sprinting ? 120 : 95) * pitch + Math.random() * 18, 34 * pitch, sprinting ? 0.1 : 0.075, v);
+    this.noise(sprinting ? 0.09 : 0.06, "lowpass", sprinting ? 900 : 650, 0.7, v * 0.55);
+    if (sprinting) this.noise(0.05, "highpass", 2500, 0.7, 0.035, 0.01);
+  }
+
+  public playHideRustle(entering: boolean): void {
+    if (!this.ready()) return;
+    // fabric rustle
+    this.noise(0.45, "bandpass", 1800, 0.8, 0.16, 0, 0.08, 900);
+    this.noise(0.3, "highpass", 3200, 0.6, 0.06, 0.12, 0.05);
+    // bed-spring creak
+    const b = entering ? 420 : 360;
+    if (this.ctx && this.master) {
+      const now = this.ctx.currentTime + 0.05;
+      const osc = this.ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(b, now);
+      osc.frequency.linearRampToValueAtTime(b * 0.72, now + 0.35);
+      const f = this.ctx.createBiquadFilter();
+      f.type = "bandpass";
+      f.frequency.value = 1500;
+      f.Q.value = 9;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(0.09, now + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.4);
+      osc.connect(f);
+      f.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.42);
+    }
+    this.tone("sine", 90, 50, 0.18, 0.12, 0.02);
+  }
+
+  // ---------------------------------------------------------------- items
   public playClueChime(): void {
-    if (!this.ctx || !this.master || this.muted) return;
+    if (!this.ready() || !this.ctx || !this.master) return;
     const now = this.ctx.currentTime;
-    const notes = [523.25, 659.25, 783.99, 1046.5];
+    // eerie chord: minor-second cluster with a slow swell and detune
+    const notes = [220, 233.08, 329.63, 466.16, 622.25];
     notes.forEach((freq, i) => {
       if (!this.ctx || !this.master) return;
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(freq, now + i * 0.09);
-      gain.gain.setValueAtTime(0.18, now + i * 0.09);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.45);
-      osc.connect(gain);
-      gain.connect(this.master);
-      osc.start(now + i * 0.09);
-      osc.stop(now + i * 0.09 + 0.46);
-    });
-  }
-
-  public playThrow(): void {
-    if (!this.ctx || !this.master || this.muted) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(280, now);
-    osc.frequency.exponentialRampToValueAtTime(85, now + 0.16);
-    gain.gain.setValueAtTime(0.24, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-    osc.connect(gain);
-    gain.connect(this.master);
-    osc.start(now);
-    osc.stop(now + 0.19);
-  }
-
-  public playThud(heavy = false): void {
-    if (!this.ctx || !this.master || this.muted) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = "triangle";
-    osc.frequency.setValueAtTime(heavy ? 120 : 170, now);
-    osc.frequency.exponentialRampToValueAtTime(30, now + (heavy ? 0.28 : 0.16));
-    gain.gain.setValueAtTime(heavy ? 0.45 : 0.26, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + (heavy ? 0.3 : 0.18));
-    osc.connect(gain);
-    gain.connect(this.master);
-    osc.start(now);
-    osc.stop(now + 0.32);
-  }
-
-  public playBarrierCrash(): void {
-    if (!this.ctx || !this.master || this.muted) return;
-    this.playThud(true);
-    const now = this.ctx.currentTime;
-    const bufferSize = Math.floor(this.ctx.sampleRate * 0.22);
-    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
-    }
-    const noise = this.ctx.createBufferSource();
-    noise.buffer = buffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = "bandpass";
-    filter.frequency.value = 620;
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.28, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-    noise.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.master);
-    noise.start(now);
-  }
-
-  public playWhisperSting(): void {
-    if (!this.ctx || !this.master || this.muted) return;
-    const now = this.ctx.currentTime;
-    const bufferSize = Math.floor(this.ctx.sampleRate * 0.7);
-    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      const env = Math.sin((i / bufferSize) * Math.PI);
-      data[i] = (Math.random() * 2 - 1) * env * 0.5;
-    }
-    const noise = this.ctx.createBufferSource();
-    noise.buffer = buffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = "bandpass";
-    filter.frequency.setValueAtTime(1400, now);
-    filter.frequency.linearRampToValueAtTime(2400, now + 0.6);
-    filter.Q.value = 4;
-    const gain = this.ctx.createGain();
-    gain.gain.value = 0.24;
-    noise.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.master);
-    noise.start(now);
-  }
-
-  public playAmbushScreech(): void {
-    if (!this.ctx || !this.master || this.muted) return;
-    const now = this.ctx.currentTime;
-    for (const freq of [190, 410, 890]) {
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = "sawtooth";
+      osc.type = i % 2 ? "triangle" : "sine";
       osc.frequency.setValueAtTime(freq, now);
-      osc.frequency.exponentialRampToValueAtTime(freq * 1.9, now + 0.14);
-      osc.frequency.exponentialRampToValueAtTime(freq * 0.45, now + 0.55);
-      gain.gain.setValueAtTime(0.24, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+      osc.detune.setValueAtTime(i * 4 - 8, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + 0.25 + i * 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 1.9);
       osc.connect(gain);
       gain.connect(this.master);
       osc.start(now);
-      osc.stop(now + 0.6);
+      osc.stop(now + 2.0);
+    });
+    // shimmering high bell
+    [1318.5, 1760].forEach((f, i) => this.tone("sine", f, f, 1.2, 0.05, 0.1 + i * 0.18, 0.01));
+  }
+
+  public playWeaponPickup(): void {
+    if (!this.ready()) return;
+    // metallic clink + short bright chime
+    this.noise(0.06, "highpass", 3500, 0.7, 0.18);
+    [2093, 2793, 3520].forEach((f, i) => this.tone("sine", f * (0.99 + Math.random() * 0.02), f, 0.35 + i * 0.1, 0.09 - i * 0.02, i * 0.015));
+    this.tone("triangle", 320, 180, 0.12, 0.12);
+  }
+
+  public playWeaponSwitch(): void {
+    if (!this.ready()) return;
+    this.noise(0.035, "bandpass", 2600, 2, 0.16);
+    this.tone("square", 1400, 900, 0.03, 0.04, 0.03);
+    this.noise(0.12, "bandpass", 1200, 0.8, 0.06, 0.05, 0.03);
+  }
+
+  // ---------------------------------------------------------------- combat
+  public playSwing(): void {
+    if (!this.ready()) return;
+    this.noise(0.26, "bandpass", 500, 1.4, 0.26, 0, 0.06, 2600);
+    this.noise(0.18, "bandpass", 2400, 1.0, 0.1, 0.08, 0.04, 700);
+  }
+
+  public playImpact(heavy = true): void {
+    if (!this.ready()) return;
+    this.tone("triangle", heavy ? 130 : 170, 28, heavy ? 0.3 : 0.16, heavy ? 0.5 : 0.26);
+    this.tone("sine", 62, 30, 0.34, heavy ? 0.4 : 0.2);
+    this.noise(heavy ? 0.16 : 0.09, "lowpass", 1400, 0.7, heavy ? 0.3 : 0.16);
+    this.noise(0.05, "highpass", 2800, 0.7, 0.1);
+  }
+
+  public playSmileyHurt(): void {
+    if (!this.ready() || !this.ctx || !this.master) return;
+    const now = this.ctx.currentTime;
+    // snarling hiss: descending growl + breathy noise
+    const osc = this.ctx.createOscillator();
+    osc.type = "sawtooth";
+    osc.frequency.setValueAtTime(210, now);
+    osc.frequency.exponentialRampToValueAtTime(70, now + 0.55);
+    const lfo = this.ctx.createOscillator();
+    lfo.frequency.value = 27;
+    const lfoGain = this.ctx.createGain();
+    lfoGain.gain.value = 35;
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc.frequency);
+    const f = this.ctx.createBiquadFilter();
+    f.type = "bandpass";
+    f.frequency.setValueAtTime(900, now);
+    f.frequency.exponentialRampToValueAtTime(380, now + 0.55);
+    f.Q.value = 3;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.22, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.6);
+    osc.connect(f);
+    f.connect(g);
+    g.connect(this.master);
+    osc.start(now);
+    lfo.start(now);
+    osc.stop(now + 0.62);
+    lfo.stop(now + 0.62);
+    this.noise(0.5, "highpass", 3000, 0.6, 0.12, 0.05, 0.05, 6000);
+  }
+
+  public playThrow(): void {
+    if (!this.ready()) return;
+    this.noise(0.32, "bandpass", 400, 1.2, 0.24, 0, 0.05, 1800);
+    this.tone("sine", 280, 85, 0.16, 0.12);
+  }
+
+  public playClatter(): void {
+    if (!this.ready()) return;
+    for (let i = 0; i < 4; i++) {
+      const t = i * (0.07 + Math.random() * 0.06) + (i === 0 ? 0 : 0.02);
+      const f = 900 + Math.random() * 1600;
+      this.tone("triangle", f, f * 0.6, 0.09, 0.12 / (1 + i * 0.4), t);
+      this.noise(0.05, "bandpass", f * 1.5, 2, 0.08, t);
+    }
+    this.tone("sine", 120, 50, 0.18, 0.2);
+  }
+
+  public playThud(heavy = false): void {
+    if (!this.ready()) return;
+    this.tone("triangle", heavy ? 120 : 170, 30, heavy ? 0.28 : 0.16, heavy ? 0.45 : 0.26);
+  }
+
+  public playBarrierCrash(): void {
+    if (!this.ready()) return;
+    this.playThud(true);
+    // hollow plastic knock
+    this.tone("square", 240, 120, 0.12, 0.07);
+    this.noise(0.22, "bandpass", 620, 1, 0.28);
+    // metal legs rattling
+    for (let i = 0; i < 5; i++) {
+      const t = 0.08 + i * 0.075 + Math.random() * 0.03;
+      const f = 1200 + Math.random() * 1800;
+      this.tone("triangle", f, f * 0.8, 0.07, 0.09 / (1 + i * 0.3), t);
+    }
+    this.noise(0.35, "highpass", 2000, 0.6, 0.08, 0.1, 0.02);
+  }
+
+  public playWhisperSting(): void {
+    if (!this.ready()) return;
+    this.noise(0.7, "bandpass", 1400, 4, 0.24, 0, 0.3, 2400);
+  }
+
+  public playAmbushScreech(): void {
+    if (!this.ready()) return;
+    const now = 0;
+    for (const freq of [190, 410, 890]) {
+      if (!this.ctx || !this.master) return;
+      const t = this.ctx.currentTime + now;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(freq, t);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.9, t + 0.14);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.45, t + 0.55);
+      gain.gain.setValueAtTime(0.24, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.58);
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(t);
+      osc.stop(t + 0.6);
     }
   }
 
+  /** Sharp horror sting for "HE SAW YOU HIDE!" — dissonant cluster stab + sub drop + noise burst. */
+  public playHorrorSting(): void {
+    if (!this.ready()) return;
+    [311.13, 329.63, 466.16, 622.25, 932.33].forEach((f, i) => {
+      this.tone("sawtooth", f * 1.06, f, 1.3, 0.11 - i * 0.012, 0, 0.006);
+    });
+    this.tone("sine", 90, 28, 1.1, 0.5, 0, 0.005);
+    this.noise(0.5, "highpass", 1800, 0.5, 0.3, 0, 0.004);
+    this.playAmbushScreech();
+  }
+
   public playFallWhoosh(): void {
-    if (!this.ctx || !this.master || this.muted) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(340, now);
-    osc.frequency.exponentialRampToValueAtTime(42, now + 1.1);
-    gain.gain.setValueAtTime(0.32, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.15);
-    osc.connect(gain);
-    gain.connect(this.master);
-    osc.start(now);
-    osc.stop(now + 1.2);
+    if (!this.ready()) return;
+    this.tone("sine", 340, 42, 1.1, 0.32);
+    this.noise(1.1, "bandpass", 2000, 0.8, 0.18, 0, 0.2, 200);
   }
 }

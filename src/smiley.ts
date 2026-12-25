@@ -3,6 +3,42 @@ import { AABB, ClinicBarrier } from "./types";
 
 export type SmileyState = "patrol" | "chase" | "search" | "staggered" | "defeated";
 
+interface Pose {
+  bodyY: number; // vertical offset of the whole rig (crouch lowers it)
+  lean: number; // forward pitch of the upper body
+  twist: number; // torso yaw
+  roll: number; // torso side roll
+  headPitch: number;
+  headYaw: number;
+  headRoll: number; // side-to-side head tilt
+  armLX: number;
+  armRX: number;
+  armLZ: number;
+  armRZ: number;
+  armStretch: number;
+  legLX: number;
+  legRX: number;
+  crouch: number; // 0..1 knee bend / hunch
+}
+
+const zeroPose = (): Pose => ({
+  bodyY: 0,
+  lean: 0,
+  twist: 0,
+  roll: 0,
+  headPitch: 0,
+  headYaw: 0,
+  headRoll: 0,
+  armLX: 0,
+  armRX: 0,
+  armLZ: 0.08,
+  armRZ: -0.08,
+  armStretch: 1,
+  legLX: 0,
+  legRX: 0,
+  crouch: 0,
+});
+
 export class SmileyEntity {
   public group: THREE.Group;
   public pos = new THREE.Vector3(0, 0, -6);
@@ -25,33 +61,102 @@ export class SmileyEntity {
   private wpIndex = 0;
   private lastKnownPlayer = new THREE.Vector3();
   private searchTimer = 0;
-  private armL: THREE.Mesh;
-  private armR: THREE.Mesh;
 
-  constructor(scene: THREE.Scene, faceTex: THREE.Texture) {
+  // Rig
+  private rig: THREE.Group; // vertical bob / crouch
+  private upper: THREE.Group; // lean / twist / roll, pivots at hips
+  private torsoPivot: THREE.Group; // breathing
+  private headPivot: THREE.Group;
+  private armL: THREE.Group;
+  private armR: THREE.Group;
+  private legL: THREE.Group;
+  private legR: THREE.Group;
+
+  // Animation state
+  private pose: Pose = zeroPose();
+  private gait = 0;
+  private animTime = 0;
+  private moveSpeed = 0;
+  private lungeTimer = 0; // attack swipe
+  private flinchTimer = 0; // hit recoil
+  private twitchTimer = 2;
+  private twitch = 0;
+  private twitchDir = 1;
+  private crawlAmount = 0;
+  public crawling = false;
+  public animLabel = "idle";
+
+  constructor(scene: THREE.Scene, _faceTex?: THREE.Texture) {
     this.group = new THREE.Group();
+    this.rig = new THREE.Group();
+    this.group.add(this.rig);
 
     const bodyMat = new THREE.MeshLambertMaterial({ color: 0x110e14 });
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.68, 1.55, 0.42), bodyMat);
-    torso.position.y = 1.55;
-    this.group.add(torso);
+    const furMat = new THREE.MeshLambertMaterial({ color: 0x17121a });
 
+    // Legs pivot at the hips
+    this.legL = new THREE.Group();
+    this.legL.position.set(-0.2, 1.05, 0);
+    this.legR = new THREE.Group();
+    this.legR.position.set(0.2, 1.05, 0);
     const legGeo = new THREE.BoxGeometry(0.22, 1.05, 0.24);
-    const legL = new THREE.Mesh(legGeo, bodyMat);
-    legL.position.set(-0.2, 0.52, 0);
-    const legR = new THREE.Mesh(legGeo, bodyMat);
-    legR.position.set(0.2, 0.52, 0);
-    this.group.add(legL, legR);
+    legGeo.translate(0, -0.525, 0);
+    const footGeo = new THREE.BoxGeometry(0.24, 0.1, 0.4);
+    const legLMesh = new THREE.Mesh(legGeo, bodyMat);
+    const legRMesh = new THREE.Mesh(legGeo, bodyMat);
+    const footL = new THREE.Mesh(footGeo, furMat);
+    footL.position.set(0, -1.0, 0.08);
+    const footR = footL.clone();
+    this.legL.add(legLMesh, footL);
+    this.legR.add(legRMesh, footR);
+    this.rig.add(this.legL, this.legR);
 
-    // Long creepy furry arms
+    // Upper body pivots at the hips
+    this.upper = new THREE.Group();
+    this.upper.position.set(0, 1.02, 0);
+    this.rig.add(this.upper);
+
+    this.torsoPivot = new THREE.Group();
+    this.upper.add(this.torsoPivot);
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.68, 1.55, 0.42), bodyMat);
+    torso.position.y = 0.53;
+    this.torsoPivot.add(torso);
+    // Hunched shoulder hump
+    const hump = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.26, 0.46), furMat);
+    hump.position.set(0, 1.22, -0.04);
+    this.torsoPivot.add(hump);
+
+    // Long creepy furry arms, pivoting at the shoulders, with clawed hands
     const armGeo = new THREE.BoxGeometry(0.18, 1.45, 0.2);
-    this.armL = new THREE.Mesh(armGeo, bodyMat);
-    this.armL.position.set(-0.48, 1.55, 0.15);
-    this.armR = new THREE.Mesh(armGeo, bodyMat);
-    this.armR.position.set(0.48, 1.55, 0.15);
-    this.group.add(this.armL, this.armR);
+    armGeo.translate(0, -0.72, 0);
+    const handGeo = new THREE.BoxGeometry(0.2, 0.2, 0.22);
+    const clawGeo = new THREE.ConeGeometry(0.035, 0.26, 4);
+    const clawMat = new THREE.MeshLambertMaterial({ color: 0xcfc6b6 });
+    const makeArm = () => {
+      const pivot = new THREE.Group();
+      const limb = new THREE.Mesh(armGeo, bodyMat);
+      const hand = new THREE.Mesh(handGeo, furMat);
+      hand.position.y = -1.5;
+      pivot.add(limb, hand);
+      for (let i = -1; i <= 1; i++) {
+        const claw = new THREE.Mesh(clawGeo, clawMat);
+        claw.rotation.x = Math.PI;
+        claw.position.set(i * 0.065, -1.7, 0.05);
+        pivot.add(claw);
+      }
+      return pivot;
+    };
+    this.armL = makeArm();
+    this.armL.position.set(-0.48, 1.25, 0.05);
+    this.armR = makeArm();
+    this.armR.position.set(0.48, 1.25, 0.05);
+    this.upper.add(this.armL, this.armR);
 
-    // Skull-grin head
+    // Head pivot at the neck
+    this.headPivot = new THREE.Group();
+    this.headPivot.position.set(0, 1.3, 0.02);
+    this.upper.add(this.headPivot);
+
     const headMats = [
       bodyMat,
       bodyMat,
@@ -61,8 +166,12 @@ export class SmileyEntity {
       bodyMat,
     ];
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.72, 0.56), headMats);
-    head.position.y = 2.55;
-    this.group.add(head);
+    head.position.y = 0.23;
+    this.headPivot.add(head);
+    // Matted fur mane framing the face
+    const mane = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.5, 0.62), furMat);
+    mane.position.set(0, 0.42, -0.06);
+    this.headPivot.add(mane);
 
     // Real Smiley face (cropped from Com's portrait) on a slightly curved plate
     // in front of the head, with soft alpha edges so the fur blends into the head.
@@ -85,9 +194,9 @@ export class SmileyEntity {
       side: THREE.DoubleSide,
     });
     const face = new THREE.Mesh(facePlate, faceMat);
-    face.position.set(0, 2.6, 0.36);
+    face.position.set(0, 0.28, 0.36);
     face.renderOrder = 2;
-    this.group.add(face);
+    this.headPivot.add(face);
 
     this.group.position.copy(this.pos);
     scene.add(this.group);
@@ -103,6 +212,15 @@ export class SmileyEntity {
     this.wpIndex = 0;
     this.group.visible = true;
     this.group.position.copy(this.pos);
+    this.lungeTimer = 0;
+    this.flinchTimer = 0;
+    this.crawlAmount = 0;
+    this.pose = zeroPose();
+  }
+
+  /** Trigger the attack / lunge swipe animation (called when he strikes the player). */
+  public triggerLunge(): void {
+    this.lungeTimer = 0.62;
   }
 
   public hasLineOfSight(target: THREE.Vector3, colliders: AABB[]): boolean {
@@ -131,6 +249,8 @@ export class SmileyEntity {
     this.hp = Math.max(0, this.hp - amount);
     this.staggerTimer = Math.max(this.staggerTimer, staggerSec);
     this.state = this.hp <= 0 ? "defeated" : "staggered";
+    this.flinchTimer = 0.55;
+    this.lungeTimer = 0;
 
     if (knockFrom) {
       const dx = this.pos.x - knockFrom.x;
@@ -158,6 +278,8 @@ export class SmileyEntity {
     onBarrierTrip: () => void
   ): { canSeePlayer: boolean; distToPlayer: number } {
     const distToPlayer = Math.hypot(playerPos.x - this.pos.x, playerPos.z - this.pos.z);
+    const before = { x: this.pos.x, z: this.pos.z };
+    let result: { canSeePlayer: boolean; distToPlayer: number };
 
     if (this.state === "defeated") {
       return { canSeePlayer: false, distToPlayer: 999 };
@@ -175,6 +297,7 @@ export class SmileyEntity {
       if (this.staggerTimer <= 0) {
         this.state = "chase";
       }
+      this.animate(dt, time, playerPos, playerHidden, distToPlayer, 0);
       return { canSeePlayer: false, distToPlayer };
     }
 
@@ -210,6 +333,9 @@ export class SmileyEntity {
       }
     }
 
+    // When the player is hidden, prowl toward their hiding spot slowly once close.
+    if (playerHidden && distToPlayer < 6) speed = Math.min(speed, 1.6);
+
     // Move towards target with simple wall slide
     const dx = target.x - this.pos.x;
     const dz = target.z - this.pos.z;
@@ -235,6 +361,11 @@ export class SmileyEntity {
       if (!blocked(this.pos.x, tryZ)) this.pos.z = tryZ;
 
       this.group.rotation.y = Math.atan2(dx, dz);
+    } else if (playerHidden && distToPlayer < 7) {
+      // Standing by the hiding spot: turn to face it.
+      const fx = playerPos.x - this.pos.x;
+      const fz = playerPos.z - this.pos.z;
+      if (Math.hypot(fx, fz) > 0.05) this.group.rotation.y = Math.atan2(fx, fz);
     }
 
     // Check if Smiley trips over a fallen orange Clinic barrier!
@@ -243,6 +374,7 @@ export class SmileyEntity {
         if (Math.abs(this.pos.x - b.x) < 0.75 && Math.abs(this.pos.z - b.z) < 1.2) {
           this.staggerTimer = 3.2;
           this.state = "staggered";
+          this.flinchTimer = 0.7;
           b.state = "inactive";
           b.mesh.visible = false;
           onBarrierTrip();
@@ -251,17 +383,207 @@ export class SmileyEntity {
       }
     }
 
-    // Stalking animation
-    this.group.position.set(this.pos.x, Math.abs(Math.sin(time * 7)) * 0.08, this.pos.z);
-    this.armL.rotation.x = -0.35 + Math.sin(time * 7) * 0.4;
-    this.armR.rotation.x = -0.35 - Math.sin(time * 7) * 0.4;
+    this.group.position.set(this.pos.x, 0, this.pos.z);
 
     // Melee hit if close to unhidden player
     if (!playerHidden && distToPlayer < 1.35 && this.attackCooldown <= 0) {
       this.attackCooldown = 1.35;
+      this.triggerLunge();
       onHitPlayer(34);
     }
 
-    return { canSeePlayer: canSee, distToPlayer };
+    const moved = Math.hypot(this.pos.x - before.x, this.pos.z - before.z);
+    result = { canSeePlayer: canSee, distToPlayer };
+    this.animate(dt, time, playerPos, playerHidden, distToPlayer, dt > 0 ? moved / dt : 0);
+    return result;
+  }
+
+  /** State-driven procedural animation with smooth blending between poses. */
+  private animate(
+    dt: number,
+    _time: number,
+    playerPos: THREE.Vector3,
+    playerHidden: boolean,
+    distToPlayer: number,
+    speed: number
+  ): void {
+    this.animTime += dt;
+    const t = this.animTime;
+    this.moveSpeed += (speed - this.moveSpeed) * Math.min(1, dt * 6);
+    const moving = Math.min(1, this.moveSpeed / 2.6);
+    const sprint = this.state === "chase" ? Math.min(1, this.moveSpeed / 4.0) : 0;
+
+    // Gait phase follows actual movement; asymmetric creepy timing.
+    this.gait += dt * (3.2 + this.moveSpeed * 1.55);
+
+    // Crawl / crouch when approaching or peering at a hiding spot.
+    const wantCrawl = playerHidden && distToPlayer < 5.5 && this.state !== "staggered" ? 1 : 0;
+    this.crawlAmount += (wantCrawl - this.crawlAmount) * Math.min(1, dt * 3.5);
+    this.crawling = this.crawlAmount > 0.5;
+
+    // Eerie head twitch at irregular intervals
+    this.twitchTimer -= dt;
+    if (this.twitchTimer <= 0) {
+      this.twitch = 1;
+      this.twitchDir = Math.random() < 0.5 ? -1 : 1;
+      this.twitchTimer = 1.6 + Math.random() * 3.2;
+    }
+    this.twitch = Math.max(0, this.twitch - dt * 5.5);
+    const twitchKick = Math.sin(this.twitch * Math.PI) * this.twitchDir;
+
+    const target = zeroPose();
+    const g = this.gait;
+    const breath = Math.sin(t * 1.7);
+
+    if (this.state === "staggered") {
+      // Hit-stun recoil & flinch
+      this.animLabel = "staggered";
+      const f = Math.min(1, this.flinchTimer / 0.55);
+      target.lean = -0.42 - 0.25 * f;
+      target.roll = Math.sin(t * 30) * 0.05;
+      target.headPitch = -0.45 * f - 0.1;
+      target.headRoll = 0.25 * this.twitchDir;
+      target.armLX = 0.55;
+      target.armRX = 0.35;
+      target.armLZ = 0.55;
+      target.armRZ = -0.55;
+      target.legLX = -0.15;
+      target.legRX = 0.2;
+      target.bodyY = -0.08;
+    } else if (this.crawlAmount > 0.05) {
+      // Low crawl / crouch toward the hiding spot
+      this.animLabel = "crawl";
+      const c = this.crawlAmount;
+      const crawl = Math.sin(g * 0.8);
+      target.crouch = c;
+      target.bodyY = -0.62 * c;
+      target.lean = 0.95 * c + 0.12;
+      target.headPitch = -0.75 * c + Math.sin(t * 0.9) * 0.05; // cranes head up to peer
+      target.headRoll = Math.sin(t * 0.7) * 0.35 * c + twitchKick * 0.12;
+      target.armLX = -1.25 * c + crawl * 0.35 * moving;
+      target.armRX = -1.25 * c - crawl * 0.35 * moving;
+      target.armLZ = 0.25;
+      target.armRZ = -0.25;
+      target.legLX = -0.9 * c + crawl * 0.3 * moving;
+      target.legRX = -0.9 * c - crawl * 0.3 * moving;
+      target.twist = crawl * 0.08;
+    } else if (sprint > 0.05) {
+      // Pursuit sprint: forward lean, long clawed arms reaching / pumping
+      this.animLabel = "sprint";
+      const s = Math.sin(g * 1.25);
+      target.lean = 0.38 * sprint + 0.08;
+      target.headPitch = -0.22 * sprint;
+      target.headRoll = Math.sin(t * 2.3) * 0.08 + twitchKick * 0.18;
+      target.armLX = -1.35 * sprint - s * 0.35;
+      target.armRX = -1.35 * sprint + s * 0.35;
+      target.armLZ = 0.12 + Math.sin(t * 9) * 0.05;
+      target.armRZ = -0.12 - Math.sin(t * 9 + 1) * 0.05;
+      target.legLX = s * 0.85 * sprint;
+      target.legRX = -s * 0.85 * sprint;
+      target.twist = s * 0.12;
+      target.bodyY = Math.abs(Math.cos(g * 1.25)) * 0.12 * sprint;
+    } else {
+      // Idle / stalking prowl: asymmetric creepy gait, hunched shoulders, slow head tilt
+      this.animLabel = moving > 0.1 ? "prowl" : "idle";
+      const s = Math.sin(g);
+      const sAsym = Math.sin(g + 0.55) * 0.75; // right side lags and is shorter
+      target.lean = 0.16 + 0.04 * moving;
+      target.roll = s * 0.06 * moving + Math.sin(t * 0.6) * 0.03;
+      target.twist = s * 0.1 * moving;
+      target.headRoll = Math.sin(t * 0.55) * 0.28 + twitchKick * 0.22;
+      target.headYaw = Math.sin(t * 0.37) * 0.18;
+      target.headPitch = 0.08 + Math.sin(t * 0.8) * 0.05;
+      target.armLX = -0.25 + s * 0.45 * moving;
+      target.armRX = -0.25 - sAsym * 0.45 * moving + Math.sin(t * 1.1) * 0.06;
+      target.armLZ = 0.1 + Math.sin(t * 0.9) * 0.04;
+      target.armRZ = -0.1;
+      target.legLX = s * 0.6 * moving;
+      target.legRX = -sAsym * 0.6 * moving;
+      target.bodyY = Math.abs(Math.sin(g)) * 0.07 * moving;
+    }
+
+    // Long stretching-arm reach when near the player (hallways / clinic)
+    if (this.state !== "staggered" && this.crawlAmount < 0.5 && !playerHidden && distToPlayer < 4.2 && distToPlayer > 1.2) {
+      const reach = Math.min(1, (4.2 - distToPlayer) / 2.6);
+      target.armStretch = 1 + reach * 0.75;
+      target.armLX = target.armLX * (1 - reach) + -1.5 * reach;
+      target.armRX = target.armRX * (1 - reach) + -1.5 * reach;
+      target.armLZ = target.armLZ * (1 - reach) + -0.12 * reach;
+      target.armRZ = target.armRZ * (1 - reach) + 0.12 * reach;
+      target.lean += 0.12 * reach;
+    }
+
+    // Attack / lunge swipe: wind-up then slash toward the camera
+    if (this.lungeTimer > 0) {
+      this.lungeTimer = Math.max(0, this.lungeTimer - dt);
+      this.animLabel = "lunge";
+      const p = 1 - this.lungeTimer / 0.62; // 0..1
+      if (p < 0.38) {
+        const w = p / 0.38; // wind-up
+        target.armRX = 0.9 * w - 0.3;
+        target.armRZ = -0.9 * w;
+        target.armLX = -0.9 * w;
+        target.lean = 0.1 - 0.2 * w;
+        target.twist = -0.35 * w;
+        target.headPitch = -0.1;
+      } else {
+        const s = Math.min(1, (p - 0.38) / 0.3); // slash
+        const e = 1 - Math.pow(1 - s, 3);
+        target.armRX = 0.9 - 2.6 * e;
+        target.armRZ = -0.9 + 1.3 * e;
+        target.armLX = -0.9 - 0.6 * e;
+        target.lean = -0.1 + 0.55 * e;
+        target.twist = -0.35 + 0.7 * e;
+        target.armStretch = 1 + 0.35 * e;
+      }
+    }
+
+    // Flinch overlay right after being struck
+    if (this.flinchTimer > 0) {
+      this.flinchTimer = Math.max(0, this.flinchTimer - dt);
+      if (this.state !== "staggered") {
+        const f = this.flinchTimer / 0.55;
+        target.lean -= 0.35 * f;
+        target.headPitch -= 0.3 * f;
+      }
+    }
+
+    // Smooth blending toward the target pose
+    const k = Math.min(1, dt * (this.lungeTimer > 0 ? 22 : 9));
+    const P = this.pose;
+    (Object.keys(target) as (keyof Pose)[]).forEach((key) => {
+      P[key] += (target[key] - P[key]) * k;
+    });
+
+    // Apply pose
+    const crouch = P.crouch;
+    this.rig.position.y = P.bodyY;
+    this.upper.rotation.set(P.lean + crouch * 0.0, P.twist, P.roll);
+    // Breathing / ribcage heave
+    const heave = 1 + breath * 0.035;
+    this.torsoPivot.scale.set(1 + breath * 0.025, heave, 1 + breath * 0.04);
+    this.headPivot.rotation.set(P.headPitch, P.headYaw, P.headRoll + twitchKick * 0.05);
+    this.headPivot.position.y = 1.3 + breath * 0.015;
+
+    this.armL.rotation.set(P.armLX, 0, P.armLZ);
+    this.armR.rotation.set(P.armRX, 0, P.armRZ);
+    this.armL.scale.y = P.armStretch;
+    this.armR.scale.y = P.armStretch;
+
+    // Crouch folds the legs: thighs swing forward, shins would tuck; approximate by
+    // rotating legs and dropping the rig (already in bodyY).
+    this.legL.rotation.x = P.legLX + crouch * 0.9;
+    this.legR.rotation.x = P.legRX + crouch * 0.9;
+    this.legL.rotation.z = crouch * 0.25;
+    this.legR.rotation.z = -crouch * 0.25;
+
+    // Face the player a touch with the head when close
+    if (distToPlayer < 6 && this.state !== "staggered") {
+      const fx = playerPos.x - this.pos.x;
+      const fz = playerPos.z - this.pos.z;
+      let rel = Math.atan2(fx, fz) - this.group.rotation.y;
+      rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+      this.headPivot.rotation.y += Math.max(-0.6, Math.min(0.6, rel)) * 0.6;
+    }
   }
 }

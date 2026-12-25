@@ -733,3 +733,69 @@ body.tv-device #interact-prompt {
 body.tv-device #touch-controls {
   display: none !important;
 }
+
+/* Subtitle whisper for Smiley's "Open your eyes" voice clips */
+#voice-subtitle {
+  position: fixed;
+  left: 50%;
+  bottom: 24%;
+  transform: translateX(-50%);
+  z-index: 18;
+  pointer-events: none;
+  font-style: italic;
+  letter-spacing: 0.16em;
+  font-size: clamp(1rem, 2.6vw, 1.6rem);
+  color: rgba(255, 226, 226, 0.92);
+  text-shadow: 0 0 12px rgba(160, 20, 40, 0.85), 0 2px 8px #000;
+  opacity: 0;
+  transition: opacity 0.45s ease;
+  text-align: center;
+  width: 90%;
+}
+#voice-subtitle.active {
+  opacity: 1;
+  animation: subtitle-tremble 2.8s ease-in-out infinite;
+}
+@keyframes subtitle-tremble {
+  0%, 100% { transform: translateX(-50%); }
+  50% { transform: translateX(calc(-50% + 1.5px)) skewX(-1deg); }
+}
+
+/* Eyelid-close animation when holding Close Eyes */
+#eyes-closed-overlay .eyes-text,
+#eyes-closed-overlay .eyes-sub {
+  position: relative;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity 0.25s ease 0.2s;
+}
+#eyes-closed-overlay.active .eyes-text,
+#eyes-closed-overlay.active .eyes-sub {
+  opacity: 1;
+}
+.eyelid {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 52%;
+  background: #020204;
+  z-index: 1;
+  transition: transform 0.32s cubic-bezier(0.55, 0, 0.35, 1);
+  pointer-events: none;
+}
+.eyelid-top {
+  top: 0;
+  transform: translateY(-102%);
+  border-radius: 0 0 50% 50% / 0 0 18% 18%;
+  box-shadow: 0 6px 30px rgba(0, 0, 0, 0.9);
+}
+.eyelid-bottom {
+  bottom: 0;
+  transform: translateY(102%);
+  border-radius: 50% 50% 0 0 / 18% 18% 0 0;
+  box-shadow: 0 -6px 30px rgba(0, 0, 0, 0.9);
+}
+#eyes-closed-overlay.active .eyelid-top,
+#eyes-closed-overlay.active .eyelid-bottom {
+  transform: translateY(0);
+}

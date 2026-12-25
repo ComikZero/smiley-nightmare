@@ -22,6 +22,7 @@ export class HudManager {
   private ambushFace = document.getElementById("ambush-face")!;
   private ambushCaption = document.getElementById("ambush-caption")!;
   private whisperBanner = document.getElementById("whisper-banner")!;
+  private voiceSubtitle = document.getElementById("voice-subtitle")!;
 
   private titleScreen = document.getElementById("title-screen")!;
   private pauseScreen = document.getElementById("pause-screen")!;
@@ -142,6 +143,17 @@ export class HudManager {
     this.hidingOverlay.classList.toggle("active", hiding);
     if (spotLabel) {
       this.hidingLabel.textContent = `HIDING: ${spotLabel.toUpperCase()} — PRESS [E] / USE TO EXIT`;
+    }
+  }
+
+  /** Subtle subtitle of Smiley's spoken "Open your eyes" line. */
+  public showVoiceSubtitle(text: string | null): void {
+    if (!this.voiceSubtitle) return;
+    if (!text) {
+      this.voiceSubtitle.classList.remove("active");
+    } else {
+      this.voiceSubtitle.textContent = text;
+      this.voiceSubtitle.classList.add("active");
     }
   }
 

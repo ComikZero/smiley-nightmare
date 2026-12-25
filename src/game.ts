@@ -79,6 +79,24 @@ export class SmileyGame {
   private barriersPushed = 0;
   private smileyHits = 0;
 
+  // Animation state
+  private camY = 1.45; // smoothed eye height (crouch/duck under beds & hiding spots)
+  private shakeAmp = 0;
+  private shakeTime = 0;
+  private camPunch = 0;
+  private equipAnim = 1; // 0 = dropped out of view, 1 = raised
+  private throwAnim = 0;
+  private hitStop = 0;
+  private swingHitChecked = false;
+  private lastStepIndex = 0;
+  private wasCloseEyes = false;
+  private wasCanSee = false;
+  private hideTauntTimer = 3.5;
+  private eyesVoiceSpoken = false;
+  private voiceSubtitleTimer = 0;
+  private hidingBlend = 0;
+  public voiceEvents: { reason: string; take: number; t: number }[] = [];
+
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     const isMobile =
@@ -123,7 +141,7 @@ export class SmileyGame {
     this.playerLight.position.set(0, -0.1, 0);
     this.camera.add(this.playerLight);
 
-    // First-person weapon viewmodel
+    // First-person weapon viewmodel (right hand + held weapon)
     this.weaponGroup = new THREE.Group();
     this.weaponGroup.position.set(0.36, -0.32, -0.58);
     this.camera.add(this.weaponGroup);
@@ -134,6 +152,12 @@ export class SmileyGame {
     this.input = new InputManager(canvas);
     this.audio = new SoundEngine();
     this.hud = new HudManager(this.textures.smileyDataUrl);
+    this.audio.onVoiceStart = (info) => {
+      const lines = ["\"Open... your eyes.\"", "\"Open your eyes...\"", "\"Come on... open your eyes.\""];
+      this.hud.showVoiceSubtitle(lines[info.take - 1] ?? "\"Open your eyes...\"");
+      this.voiceSubtitleTimer = 3.4;
+      this.voiceEvents.push({ reason: info.reason, take: info.take, t: this.totalTime });
+    };
 
     this.hud.onSelectWeapon = (id) => this.equipWeapon(id);
 
@@ -258,6 +282,15 @@ export class SmileyGame {
     this.fallTimer = 0;
     this.barriersPushed = 0;
     this.smileyHits = 0;
+    this.camY = 1.45;
+    this.shakeAmp = 0;
+    this.equipAnim = 1;
+    this.throwAnim = 0;
+    this.hitStop = 0;
+    this.hideTauntTimer = 3.5;
+    this.eyesVoiceSpoken = false;
+    this.wasCanSee = false;
+    this.hud.showVoiceSubtitle(null);
 
     if (this.thrownDumbbell) {
       this.scene.remove(this.thrownDumbbell.mesh);
@@ -349,6 +382,8 @@ export class SmileyGame {
 
   private equipWeapon(id: WeaponId): void {
     if (!this.ownedWeapons.includes(id)) return;
+    if (this.equippedWeapon !== id && this.equippedWeapon !== null) this.audio.playWeaponSwitch();
+    if (this.equippedWeapon !== id) this.equipAnim = 0; // drop-and-raise transition
     this.equippedWeapon = id;
     this.hud.renderWeapons(this.ownedWeapons, this.equippedWeapon);
     this.rebuildWeaponModel();
@@ -364,10 +399,30 @@ export class SmileyGame {
     }
   }
 
+  /** First-person right hand + forearm (always visible in the bottom-right of the view). */
+  private buildHand(): THREE.Group {
+    const hand = new THREE.Group();
+    const skin = new THREE.MeshLambertMaterial({ color: 0xc9a084 });
+    const sleeve = new THREE.MeshLambertMaterial({ color: 0x2b3446 });
+    const palm = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.07, 0.13), skin);
+    const fingers = new THREE.Mesh(new THREE.BoxGeometry(0.105, 0.075, 0.07), skin);
+    fingers.position.set(0, 0.012, -0.09);
+    const thumb = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.045, 0.08), skin);
+    thumb.position.set(-0.065, 0.015, -0.03);
+    thumb.rotation.y = 0.5;
+    const forearm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.09, 0.42), sleeve);
+    forearm.position.set(0.02, -0.03, 0.26);
+    forearm.rotation.x = -0.12;
+    hand.add(palm, fingers, thumb, forearm);
+    hand.rotation.set(0.15, -0.25, 0.1);
+    return hand;
+  }
+
   private rebuildWeaponModel(): void {
     while (this.weaponGroup.children.length > 0) {
       this.weaponGroup.remove(this.weaponGroup.children[0]);
     }
+    this.weaponGroup.add(this.buildHand());
     if (!this.equippedWeapon) return;
 
     const metal = new THREE.MeshLambertMaterial({ color: 0x8b95a5 });
@@ -383,6 +438,7 @@ export class SmileyGame {
       w1.position.x = -0.14;
       const w2 = w1.clone();
       w2.position.x = 0.14;
+      bar.position.y = 0.02;
       this.weaponGroup.add(bar, w1, w2);
     } else if (this.equippedWeapon === "lantern") {
       const body = new THREE.Mesh(
@@ -402,7 +458,10 @@ export class SmileyGame {
         new THREE.CylinderGeometry(0.03, 0.03, 0.72, 6),
         new THREE.MeshLambertMaterial({ color: 0x60a5fa })
       );
-      bar.rotation.x = Math.PI / 2.6;
+      bar.rotation.x = Math.PI / 3.2;
+      bar.rotation.z = -0.3;
+      bar.scale.set(1, 0.8, 1);
+      bar.position.set(-0.03, 0.1, -0.1);
       this.weaponGroup.add(bar);
     }
   }
@@ -411,6 +470,7 @@ export class SmileyGame {
     this.hp = Math.max(0, this.hp - amount);
     this.hud.flashDamage();
     this.audio.playThud(true);
+    this.addShake(cause === "ambush" ? 0.16 : 0.09);
     if (this.hp <= 0) {
       this.endRun(cause);
     }
@@ -439,6 +499,7 @@ export class SmileyGame {
       }
       this.attackCooldown = def.cooldown;
       this.audio.playThrow();
+      this.throwAnim = 1;
 
       const g = new THREE.Group();
       const metal = new THREE.MeshLambertMaterial({ color: 0x475569 });
@@ -473,7 +534,8 @@ export class SmileyGame {
 
     this.attackCooldown = def.cooldown;
     this.swingAnim = 1.0;
-    this.audio.playThrow();
+    this.swingHitChecked = false;
+    this.audio.playSwing();
 
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
     forward.y = 0;
@@ -494,7 +556,11 @@ export class SmileyGame {
 
     if (sd <= def.range && (dot > 0.35 || def.lightBoost)) {
       this.smileyHits++;
-      this.audio.playThud(true);
+      this.audio.playImpact(true);
+      this.audio.playSmileyHurt();
+      this.addShake(0.07);
+      this.camPunch = 0.06;
+      this.hitStop = 0.07;
       const defeated = this.smiley.takeDamage(def.damage, def.stagger, this.playerPos);
       this.hud.toast(
         def.lightBoost
@@ -532,7 +598,9 @@ export class SmileyGame {
         const sd = Math.hypot(td.pos.x - this.smiley.pos.x, td.pos.z - this.smiley.pos.z);
         if (sd < 0.95 && td.pos.y < 2.8) {
           this.smileyHits++;
-          this.audio.playThud(true);
+          this.audio.playImpact(true);
+          this.audio.playSmileyHurt();
+          this.addShake(0.07);
           const def = WEAPONS.dumbbell;
           const defeated = this.smiley.takeDamage(def.damage, def.stagger, this.playerPos);
           this.hud.toast(`Direct hit! Iron Dumbbell staggered Smiley! (-${def.damage} HP)`);
@@ -547,7 +615,7 @@ export class SmileyGame {
         if (td.pos.x > c.minX && td.pos.x < c.maxX && td.pos.z > c.minZ && td.pos.z < c.maxZ) {
           td.vel.x *= -0.35;
           td.vel.z *= -0.35;
-          this.audio.playThud(false);
+          this.audio.playClatter();
           break;
         }
       }
@@ -555,7 +623,7 @@ export class SmileyGame {
       if (td.pos.y <= 0.16) {
         td.pos.y = 0.16;
         td.landed = true;
-        this.audio.playThud(false);
+        this.audio.playClatter();
       }
       td.mesh.position.copy(td.pos);
     }
@@ -601,6 +669,7 @@ export class SmileyGame {
         if (this.eyesEventCooldown <= 0) {
           this.eyesEventPhase = "warning";
           this.eyesEventTimer = 2.8;
+          this.eyesVoiceSpoken = false;
           this.audio.playWhisperSting();
           this.hud.setWhisper('"Open your eyes... Open your eyes..."  [HOLD C / LT / EYES]');
         }
@@ -611,6 +680,11 @@ export class SmileyGame {
         this.eyesEventPhase = "hold";
         this.eyesEventTimer = 3.0;
         this.hud.setWhisper(null);
+        // Eyes closed, Smiley close by: he coaxes you to look.
+        if (!this.eyesVoiceSpoken) {
+          this.eyesVoiceSpoken = true;
+          this.speakOpenYourEyes("eyes-closed-during-event", 1);
+        }
       } else if (this.eyesEventTimer <= 0) {
         this.eyesEventPhase = "idle";
         this.eyesEventCooldown = 28;
@@ -700,8 +774,11 @@ export class SmileyGame {
     if (this.activeHidingSpot && this.spottedAmbushTimer > 0) {
       this.spottedAmbushTimer -= dt;
       if (this.spottedAmbushTimer <= 0) {
-        this.audio.playAmbushScreech();
+        this.audio.playHorrorSting();
         this.hud.triggerAmbushOverlay("HE SAW YOU HIDE!", 1100);
+        this.addShake(0.18);
+        this.smiley.triggerLunge();
+        this.speakOpenYourEyes("ambush-saw-you-hide", 0.6);
         const spot = this.activeHidingSpot;
         this.activeHidingSpot = null;
         this.hud.setHiding(false);
@@ -772,6 +849,7 @@ export class SmileyGame {
         this.activeHidingSpot = null;
         this.spottedAmbushTimer = 0;
         this.hud.setHiding(false);
+        this.audio.playHideRustle(false);
       };
     } else {
       // Gather every interactable in range and use the closest one, so a nearby
@@ -807,7 +885,7 @@ export class SmileyGame {
             action: () => {
               w.collected = true;
               w.mesh.visible = false;
-              this.audio.playClueChime();
+              this.audio.playWeaponPickup();
               if (!this.ownedWeapons.includes(w.weaponId)) {
                 this.ownedWeapons.push(w.weaponId);
               }
@@ -828,6 +906,7 @@ export class SmileyGame {
               this.world.pushBarrier(b);
               this.barriersPushed++;
               this.audio.playBarrierCrash();
+              this.addShake(0.05);
               this.hud.toast("Barrier knocked down! Another orange barrier warped down the hall...");
             },
           });
@@ -847,6 +926,8 @@ export class SmileyGame {
               this.yaw = spot.lookYaw;
               this.pitch = 0;
               this.hud.setHiding(true, spot.label);
+              this.audio.playHideRustle(true);
+              this.hideTauntTimer = 2.2 + Math.random() * 1.5;
               if (this.lastSmileyCanSee && this.smiley.state !== "defeated") {
                 this.spottedAmbushTimer = 0.85;
               } else {
@@ -917,22 +998,66 @@ export class SmileyGame {
     const riftReady = this.world.clues.every((c) => c.collected);
     this.world.updateVisuals(this.totalTime, dt, riftReady);
 
-    this.audio.updateAmbience(dt, sRes.distToPlayer, moving && !this.activeHidingSpot, sprinting);
+    this.audio.updateAmbience(dt, sRes.distToPlayer, moving && !this.activeHidingSpot, sprinting, {
+      hiding: Boolean(this.activeHidingSpot),
+      eyesClosed: inp.closeEyes || this.eyesEventPhase === "hold",
+    });
 
-    const bobY = moving && !this.activeHidingSpot ? Math.sin(this.bobPhase) * 0.045 : 0;
-    this.camera.position.set(this.playerPos.x, this.playerPos.y + bobY, this.playerPos.z);
+    // Footsteps synced to the walk/sprint bob (one step per half bob cycle)
+    if (moving && !this.activeHidingSpot) {
+      const stepIndex = Math.floor(this.bobPhase / Math.PI);
+      if (stepIndex !== this.lastStepIndex) {
+        this.lastStepIndex = stepIndex;
+        this.audio.playFootstep(sprinting, stepIndex);
+      }
+    }
+
+    this.updateVoiceTriggers(dt, inp.closeEyes, sRes.distToPlayer, sRes.canSeePlayer);
+
+    // Smooth camera crouch/duck when sliding under the bed or entering/exiting hiding spots
+    const targetCamY = this.playerPos.y;
+    this.camY += (targetCamY - this.camY) * Math.min(1, dt * 7.5);
+    const bobY = moving && !this.activeHidingSpot ? Math.sin(this.bobPhase) * (sprinting ? 0.065 : 0.045) : 0;
+    let swayX = 0;
+    let swayY = 0;
+    let roll = 0;
+    if (this.activeHidingSpot) {
+      // Subtle scared breathing sway while hiding
+      this.hidingBlend = Math.min(1, this.hidingBlend + dt * 3);
+      swayY = Math.sin(this.totalTime * 2.1) * 0.012 * this.hidingBlend;
+      swayX = Math.sin(this.totalTime * 1.3) * 0.008 * this.hidingBlend;
+      roll = Math.sin(this.totalTime * 1.1) * 0.012 * this.hidingBlend;
+    } else {
+      this.hidingBlend = 0;
+      if (!moving) {
+        // idle breathing
+        swayY = Math.sin(this.totalTime * 1.6) * 0.006;
+      }
+    }
+
+    // Screen shake / camera kick
+    let shakeX = 0;
+    let shakeY = 0;
+    if (this.shakeAmp > 0.0005) {
+      this.shakeTime += dt;
+      shakeX = (Math.sin(this.shakeTime * 71) * 0.6 + Math.sin(this.shakeTime * 113) * 0.4) * this.shakeAmp;
+      shakeY = (Math.sin(this.shakeTime * 83 + 1.3) * 0.6 + Math.sin(this.shakeTime * 59) * 0.4) * this.shakeAmp;
+      roll += Math.sin(this.shakeTime * 67) * this.shakeAmp * 0.35;
+      this.shakeAmp *= Math.exp(-dt * 7);
+    }
+    this.camPunch += (0 - this.camPunch) * Math.min(1, dt * 10);
+
+    this.camera.position.set(this.playerPos.x + swayX, this.camY + bobY + swayY + shakeY, this.playerPos.z);
     this.camera.rotation.order = "YXZ";
     this.camera.rotation.y = this.yaw;
-    this.camera.rotation.x = this.pitch;
+    this.camera.rotation.x = this.pitch + shakeX * 0.5 - this.camPunch;
+    this.camera.rotation.z = roll;
 
-    if (this.swingAnim > 0) {
-      this.swingAnim = Math.max(0, this.swingAnim - dt * 4.2);
-      const s = Math.sin(this.swingAnim * Math.PI);
-      this.weaponGroup.position.set(0.36 - s * 0.16, -0.32 - s * 0.08, -0.58 - s * 0.24);
-      this.weaponGroup.rotation.x = -s * 0.85;
-    } else {
-      this.weaponGroup.position.set(0.36, -0.32 + bobY * 0.4, -0.58);
-      this.weaponGroup.rotation.x = 0;
+    this.updateViewmodel(dt, moving, sprinting, bobY);
+
+    if (this.voiceSubtitleTimer > 0) {
+      this.voiceSubtitleTimer -= dt;
+      if (this.voiceSubtitleTimer <= 0) this.hud.showVoiceSubtitle(null);
     }
 
     this.hud.updateStats(
@@ -944,6 +1069,152 @@ export class SmileyGame {
       this.smiley.damagedOnce && this.smiley.state !== "defeated",
       sRes.distToPlayer < 10
     );
+  }
+
+  private addShake(amount: number): void {
+    this.shakeAmp = Math.min(0.25, Math.max(this.shakeAmp, amount));
+  }
+
+  /** Stereo pan for Smiley's voice: where he is relative to the direction the player faces. */
+  private smileyPan(): number {
+    const dx = this.smiley.pos.x - this.playerPos.x;
+    const dz = this.smiley.pos.z - this.playerPos.z;
+    const len = Math.hypot(dx, dz) || 1;
+    const rightX = Math.cos(this.yaw);
+    const rightZ = -Math.sin(this.yaw);
+    return (dx / len) * rightX + (dz / len) * rightZ;
+  }
+
+  private speakOpenYourEyes(reason: string, chance: number): boolean {
+    if (this.smiley.state === "defeated") return false;
+    if (Math.random() > chance) return false;
+    const dist = Math.hypot(this.smiley.pos.x - this.playerPos.x, this.smiley.pos.z - this.playerPos.z);
+    return (
+      this.audio.playOpenYourEyes({ distance: dist, pan: this.smileyPan(), reason }) > 0
+    );
+  }
+
+  private updateVoiceTriggers(dt: number, closeEyes: boolean, smileyDist: number, canSee: boolean): void {
+    const alive = this.smiley.state !== "defeated";
+
+    // 1. Player closes their eyes while Smiley is close / stalking nearby.
+    if (closeEyes && !this.wasCloseEyes && alive && !this.activeHidingSpot && smileyDist < 14) {
+      this.speakOpenYourEyes("eyes-closed-smiley-near", 1);
+    }
+    this.wasCloseEyes = closeEyes;
+
+    // 2. Smiley prowls near the player's hiding spot, taunting them to look / come out.
+    if (this.activeHidingSpot && alive) {
+      if (smileyDist < 8.5) {
+        this.hideTauntTimer -= dt;
+        if (this.hideTauntTimer <= 0) {
+          if (this.speakOpenYourEyes("hiding-smiley-prowling", 1)) {
+            this.hideTauntTimer = 7 + Math.random() * 3;
+          } else {
+            this.hideTauntTimer = 1.0;
+          }
+        }
+      }
+    }
+
+    // 3. Occasionally when Smiley spots the player.
+    if (canSee && !this.wasCanSee && alive && !this.activeHidingSpot) {
+      this.speakOpenYourEyes("smiley-spotted-player", 0.35);
+    }
+    this.wasCanSee = canSee;
+  }
+
+  /** First-person hand / weapon animation: breathing sway, bob, equip, swing, throw. */
+  private updateViewmodel(dt: number, moving: boolean, sprinting: boolean, bobY: number): void {
+    const base = { x: 0.36, y: -0.32, z: -0.58 };
+    let px = base.x;
+    let py = base.y;
+    let pz = base.z;
+    let rx = 0;
+    let ry = 0;
+    let rz = 0;
+
+    // Idle breathing sway
+    const bt = this.totalTime;
+    px += Math.sin(bt * 1.5) * 0.006;
+    py += Math.sin(bt * 1.9) * 0.008;
+    rz += Math.sin(bt * 1.2) * 0.015;
+
+    // Walk / sprint bob (figure-eight)
+    if (moving && !this.activeHidingSpot) {
+      const amp = sprinting ? 1.7 : 1;
+      px += Math.cos(this.bobPhase * 0.5) * 0.018 * amp;
+      py += Math.abs(Math.sin(this.bobPhase)) * -0.02 * amp + bobY * 0.3;
+      rz += Math.sin(this.bobPhase * 0.5) * 0.04 * amp;
+      if (sprinting) rx += 0.18;
+    }
+
+    // Equip / switch: drop out of view then raise
+    if (this.equipAnim < 1) {
+      this.equipAnim = Math.min(1, this.equipAnim + dt * 3.2);
+    }
+    const eq = this.equipAnim;
+    const drop = 1 - Math.sin(eq * Math.PI * 0.5);
+    py -= drop * 0.38;
+    rx -= drop * 0.9;
+    rz += drop * 0.3;
+
+    // Melee wind-up + swing arc (with hit-stop freeze on impact)
+    if (this.swingAnim > 0) {
+      if (this.hitStop > 0) {
+        this.hitStop -= dt;
+      } else {
+        this.swingAnim = Math.max(0, this.swingAnim - dt * 3.4);
+      }
+      const p = 1 - this.swingAnim; // 0..1
+      if (p < 0.28) {
+        // wind-up: pull back and up
+        const w = p / 0.28;
+        const e = w * w;
+        px += 0.08 * e;
+        py += 0.1 * e;
+        pz += 0.12 * e;
+        rx += 0.9 * e;
+        ry -= 0.35 * e;
+      } else {
+        // slash down and across toward the centre of the view
+        const sw = Math.min(1, (p - 0.28) / 0.32);
+        const e = 1 - Math.pow(1 - sw, 3);
+        const back = p > 0.6 ? (p - 0.6) / 0.4 : 0;
+        const k = e * (1 - back);
+        px += 0.08 - 0.34 * k;
+        py += 0.1 - 0.26 * k;
+        pz += 0.12 - 0.36 * k;
+        rx += 0.9 - 2.1 * k;
+        ry += -0.35 + 0.8 * k;
+        rz -= 0.6 * k;
+      }
+    }
+
+    // Throw animation: wind back then whip forward
+    if (this.throwAnim > 0) {
+      this.throwAnim = Math.max(0, this.throwAnim - dt * 2.6);
+      const p = 1 - this.throwAnim;
+      if (p < 0.35) {
+        const w = p / 0.35;
+        pz += 0.16 * w;
+        py += 0.06 * w;
+        rx += 0.8 * w;
+      } else {
+        const f = Math.min(1, (p - 0.35) / 0.3);
+        const e = 1 - Math.pow(1 - f, 3);
+        const back = p > 0.65 ? (p - 0.65) / 0.35 : 0;
+        pz += 0.16 - 0.42 * e * (1 - back * 0.5);
+        py += 0.06 + 0.08 * e;
+        rx += 0.8 - 1.9 * e * (1 - back);
+      }
+    }
+
+    // Hide the viewmodel a little while crouched under furniture
+    if (this.activeHidingSpot) py -= 0.12;
+
+    this.weaponGroup.position.set(px, py, pz);
+    this.weaponGroup.rotation.set(rx, ry, rz);
   }
 
   private stepFalling(dt: number): void {

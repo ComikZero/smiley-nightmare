@@ -28,6 +28,8 @@ export interface BuiltWorld {
   riftLight: THREE.PointLight;
   areaLights: THREE.PointLight[];
   candleFlames: THREE.Mesh[];
+  candleLights: THREE.PointLight[];
+  holeAuras: THREE.Mesh[];
   updateVisuals: (time: number, dt: number, riftReady: boolean) => void;
   applyQuality: (q: QualityLevel) => void;
   getAreaName: (x: number, z: number) => string;
@@ -43,6 +45,10 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
   const barriers: ClinicBarrier[] = [];
   const areaLights: THREE.PointLight[] = [];
   const candleFlames: THREE.Mesh[] = [];
+  const candleLights: THREE.PointLight[] = [];
+  const holeAuras: THREE.Mesh[] = [];
+  const lightBase: number[] = [];
+  const barrierFall = new Map<ClinicBarrier, number>();
 
   const H = 3.8; // wall height
   const T = 0.45; // wall thickness
@@ -173,6 +179,38 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
     glow.rotation.x = -Math.PI / 2;
     glow.position.y = 0.01;
     g.add(glow);
+
+    // Shimmering / pulsing dark energy around the broken-floor portal hole
+    const aura = new THREE.Mesh(
+      new THREE.RingGeometry(1.46, 1.95, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0x4c1d95,
+        transparent: true,
+        opacity: 0.35,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    aura.rotation.x = -Math.PI / 2;
+    aura.position.y = 0.015;
+    g.add(aura);
+    holeAuras.push(aura);
+    const aura2 = new THREE.Mesh(
+      new THREE.RingGeometry(1.0, 1.14, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0x1e1b4b,
+        transparent: true,
+        opacity: 0.5,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    aura2.rotation.x = -Math.PI / 2;
+    aura2.position.y = 0.02;
+    g.add(aura2);
+    holeAuras.push(aura2);
 
     scene.add(g);
     holes.push({
@@ -434,8 +472,10 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
     if (b.state !== "upright") return;
     b.state = "fallen";
     b.fallenTimer = 8.0;
-    b.mesh.rotation.z = Math.PI / 2 - 0.08;
-    b.mesh.position.y = 0.18;
+    // Animated knock-over: updateVisuals tips it over with a bounce.
+    barrierFall.set(b, 0);
+    b.mesh.rotation.z = 0;
+    b.mesh.position.y = 0;
     // Remove player collider so you can run past while Smiley trips on it
     const idx = colliders.indexOf(b.collider);
     if (idx !== -1) colliders.splice(idx, 1);
@@ -484,6 +524,10 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
     flame.position.set(px - 0.72, 0.43, pz);
     scene.add(flame);
     candleFlames.push(flame);
+    const cl = new THREE.PointLight(0xffa040, 0.55, 4.5, 1.6);
+    cl.position.set(px - 0.72, 0.55, pz);
+    scene.add(cl);
+    candleLights.push(cl);
   }
 
   // Collapsed Brick Crawlspace Hiding Spot
@@ -617,8 +661,61 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
   };
 
   const updateVisuals = (time: number, dt: number, riftReady: boolean) => {
-    // Sway Antique Shop indoor swing
-    swingPivot.rotation.x = Math.sin(time * 1.45) * 0.26;
+    // Gentle eerie pendulum motion on the antique shop indoor swing (slight drift + wobble)
+    swingPivot.rotation.x = Math.sin(time * 1.25) * 0.3 + Math.sin(time * 0.31) * 0.05;
+    swingPivot.rotation.z = Math.sin(time * 0.47) * 0.035;
+
+    // Flickering overhead lights (fluorescent buzz in the clinic, unsteady lamps elsewhere)
+    areaLights.forEach((l, i) => {
+      if (lightBase[i] === undefined) lightBase[i] = l.intensity;
+      const base = lightBase[i];
+      const n =
+        Math.sin(time * 13.1 + i * 1.7) * 0.5 +
+        Math.sin(time * 27.7 + i * 3.1) * 0.3 +
+        Math.sin(time * 3.3 + i) * 0.2;
+      let f = 0.9 + n * 0.1;
+      // Occasional fluorescent dropout
+      const drop = Math.sin(time * 1.9 + i * 2.3) * Math.sin(time * 7.1 + i);
+      if (drop > 0.86) f *= 0.35 + 0.3 * Math.abs(Math.sin(time * 60));
+      l.intensity = base * f;
+    });
+
+    // Portal holes: pulsing dark energy
+    holeAuras.forEach((a, i) => {
+      const ph = time * 1.6 + i * 0.9;
+      const pulse = 0.5 + 0.5 * Math.sin(ph);
+      const m = a.material as THREE.MeshBasicMaterial;
+      m.opacity = 0.18 + pulse * 0.38;
+      const sc = 1 + Math.sin(ph * 0.7) * 0.06 + pulse * 0.04;
+      a.scale.set(sc, sc, 1);
+      a.rotation.z = time * (i % 2 === 0 ? 0.35 : -0.5);
+    });
+
+    // Animated barrier knock-over fall
+    for (const b of barriers) {
+      const t = barrierFall.get(b);
+      if (t === undefined) continue;
+      if (b.state !== "fallen") {
+        barrierFall.delete(b);
+        continue;
+      }
+      const nt = Math.min(1, t + dt / 0.55);
+      barrierFall.set(b, nt);
+      // ease-in tip, then small bounce settle
+      const e = nt * nt;
+      let ang = e * (Math.PI / 2 - 0.08);
+      if (nt > 0.75) {
+        const b2 = (nt - 0.75) / 0.25;
+        ang += Math.sin(b2 * Math.PI) * 0.07;
+      }
+      b.mesh.rotation.z = ang;
+      b.mesh.position.y = 0.18 * e + (nt > 0.75 ? Math.sin(((nt - 0.75) / 0.25) * Math.PI) * 0.05 : 0);
+      if (nt >= 1) {
+        b.mesh.rotation.z = Math.PI / 2 - 0.08;
+        b.mesh.position.y = 0.18;
+        barrierFall.delete(b);
+      }
+    }
 
     // Spin floating clues & weapon pickups
     for (const c of clues) {
@@ -633,10 +730,15 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
       }
     }
 
-    // Flicker catacomb candles
+    // Softly flickering catacomb candle flames + warm point-light flicker
     candleFlames.forEach((f, idx) => {
-      const s = 0.88 + Math.sin(time * 11 + idx * 2.3) * 0.16;
-      f.scale.set(1, s, 1);
+      const fl = Math.sin(time * 11 + idx * 2.3) * 0.6 + Math.sin(time * 23.3 + idx * 1.1) * 0.4;
+      const s = 0.9 + fl * 0.16;
+      f.scale.set(1 + fl * 0.06, s, 1 + fl * 0.06);
+      f.rotation.z = Math.sin(time * 5.3 + idx) * 0.12;
+      f.position.x = (f.userData.baseX ??= f.position.x) + Math.sin(time * 7.7 + idx * 1.9) * 0.008;
+      const cl = candleLights[idx];
+      if (cl) cl.intensity = 0.55 * (0.78 + fl * 0.22) * (Math.sin(time * 31 + idx * 4) > 0.93 ? 0.6 : 1);
     });
 
     // Escape Rift pulse
@@ -676,6 +778,8 @@ export function buildWorld(scene: THREE.Scene, tex: ProceduralTextures): BuiltWo
     mimic,
     clinicArm,
     swingPivot,
+    candleLights,
+    holeAuras,
     riftPos,
     riftMesh,
     riftLight,
