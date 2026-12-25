@@ -129,6 +129,7 @@ export class SmileyGame {
 
     this.applyQuality(this.quality);
     this.bindUi();
+    this.bindAudioUnlock();
     this.onResize();
     window.addEventListener("resize", () => this.onResize());
 
@@ -185,10 +186,30 @@ export class SmileyGame {
     });
   }
 
+  /** iOS Safari only starts/resumes Web Audio inside a user gesture. */
+  private bindAudioUnlock(): void {
+    const unlock = () => this.audio.unlock();
+    const opts: AddEventListenerOptions = { passive: true };
+    window.addEventListener("touchstart", unlock, opts);
+    window.addEventListener("touchend", unlock, opts);
+    window.addEventListener("pointerdown", unlock, opts);
+    window.addEventListener("click", unlock, opts);
+    window.addEventListener("keydown", unlock, opts);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.audio.unlock();
+    });
+  }
+
   private applyQuality(q: QualityLevel): void {
     this.quality = q;
     const dpr = window.devicePixelRatio || 1;
-    const cap = q === "low" ? 1.0 : q === "medium" ? 1.25 : 1.5;
+    let cap = q === "low" ? 1.0 : q === "medium" ? 1.25 : 1.5;
+    const isTouch =
+      window.matchMedia?.("(pointer: coarse)").matches ||
+      "ontouchstart" in window ||
+      navigator.maxTouchPoints > 0;
+    // Older iPhones (6s/7/8/SE/X) have DPR 2-3; keep GPU memory and fill-rate low.
+    if (isTouch) cap = Math.min(cap, 1.5);
     this.renderer.setPixelRatio(Math.min(dpr, cap));
     this.world.applyQuality(q);
     this.hud.setQualityButtons(q);
