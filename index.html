@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#000000" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Smiley" />
+    <meta name="format-detection" content="telephone=no" />
+    <title>Smiley: Nightmare Dimension</title>
+    <link rel="icon" type="image/png" href="./icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <script type="module" crossorigin src="./assets/index-DxoRWwzz.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/three-Cfnj1e7j.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-CxLnvnJM.css">
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+      <div id="rotate-hint">Rotate your iPhone sideways for the best view</div>
+
+      <!-- Vignette / Close Eyes / Hiding Peek / Ambush Overlays -->
+      <div id="vignette"></div>
+      <div id="damage-flash"></div>
+      <div id="eyes-closed-overlay">
+        <div class="eyes-text">KEEP YOUR EYES CLOSED...</div>
+        <div class="eyes-sub" id="eyes-timer-text">Don't move. Wait for him to pass.</div>
+      </div>
+      <div id="hiding-overlay">
+        <div class="hiding-slit" id="hiding-slit-label">HIDING — PRESS [E] TO EXIT</div>
+      </div>
+      <div id="ambush-overlay">
+        <div class="ambush-face" id="ambush-face"></div>
+        <div class="ambush-caption" id="ambush-caption">HE SAW YOU HIDE!</div>
+      </div>
+
+      <!-- Whisper Banner ("Open your eyes. Open your eyes.") -->
+      <div id="whisper-banner"></div>
+
+      <!-- HUD -->
+      <div id="hud" class="hidden">
+        <div class="hud-top">
+          <div class="hud-left">
+            <div class="area-badge" id="area-name">FAMILY HOUSE — BEDROOM</div>
+            <div class="stat-row">
+              <div class="bar-wrap">
+                <span class="bar-label">HP</span>
+                <div class="bar-track"><div class="bar-fill hp-fill" id="hp-bar"></div></div>
+              </div>
+              <div class="bar-wrap">
+                <span class="bar-label">STAM</span>
+                <div class="bar-track"><div class="bar-fill stam-fill" id="stam-bar"></div></div>
+              </div>
+            </div>
+            <div class="bar-wrap hidden" id="smiley-hp-wrap">
+              <span class="bar-label smiley-label">SMILEY</span>
+              <div class="bar-track"><div class="bar-fill smiley-fill" id="smiley-hp-bar"></div></div>
+            </div>
+          </div>
+
+          <div class="hud-right">
+            <div class="clues-box">
+              <div class="clues-title">CLUES <span id="clue-count">0/4</span></div>
+              <div class="clue-dots" id="clue-dots"></div>
+            </div>
+            <div class="hud-mini-btns">
+              <button id="btn-touch-toggle" class="mini-btn" title="Toggle Touch Controls">TOUCH</button>
+              <button id="btn-mute" class="mini-btn" title="Mute Audio (M)">SFX</button>
+              <button id="btn-pause" class="mini-btn" title="Pause / Settings (Esc)">MENU</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="crosshair"></div>
+        <div id="interact-prompt" class="hidden"></div>
+        <div id="toast-feed"></div>
+
+        <!-- Weapon Bar -->
+        <div id="weapon-bar"></div>
+      </div>
+
+      <!-- Android / Touch Controls -->
+      <div id="touch-controls" class="hidden">
+        <div id="touch-joystick-zone">
+          <div id="touch-joystick-base">
+            <div id="touch-joystick-knob"></div>
+          </div>
+        </div>
+        <div id="touch-look-zone"></div>
+        <div id="touch-action-pad">
+          <button id="touch-btn-interact" class="t-btn t-interact">USE / HIDE</button>
+          <button id="touch-btn-attack" class="t-btn t-attack">ATTACK</button>
+          <button id="touch-btn-eyes" class="t-btn t-eyes">HOLD EYES</button>
+          <button id="touch-btn-weapon" class="t-btn t-weapon">WEAPON</button>
+        </div>
+      </div>
+
+      <!-- Title / Start Overlay -->
+      <div id="title-screen" class="modal-screen">
+        <div class="modal-card">
+          <div class="title-eyebrow">FIRST-PERSON HORROR RPG</div>
+          <h1 class="game-title">SMILEY</h1>
+          <div class="title-sub">NIGHTMARE DIMENSION</div>
+          <p class="title-desc">
+            You are trapped inside the interdimensional nightmare of <strong>Smiley</strong>.
+            Explore five shifting areas, dodge the lethal portal holes in the broken hallway,
+            break line-of-sight before hiding, close your eyes when he whispers, and either
+            find all <strong>4 Clues</strong> to escape through the Rift—or fight back with
+            improvised weapons.
+          </p>
+          <div class="controls-summary">
+            <div><strong>Win 11 (KB+Mouse):</strong> WASD Move · Mouse Look · Shift Sprint · E Interact/Hide/Barrier · Click/Space Attack · Hold C Close Eyes · 1–4 Weapons</div>
+            <div><strong>Controller:</strong> L-Stick Move · R-Stick Look · L3/LB Sprint · A/X Interact · RT/RB Attack · Hold LT/B Close Eyes · Y/D-Pad Weapons</div>
+            <div><strong>Android Touch:</strong> Left Stick Move/Sprint · Right Drag Look · On-Screen Action Buttons</div>
+          </div>
+          <div class="title-actions">
+            <button id="btn-start" class="primary-btn">ENTER THE NIGHTMARE</button>
+          </div>
+          <div class="quality-row">
+            <span>Graphics Quality:</span>
+            <button class="q-btn" data-q="low">Low (Fastest)</button>
+            <button class="q-btn" data-q="medium">Medium</button>
+            <button class="q-btn" data-q="high">High</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pause / Settings Modal -->
+      <div id="pause-screen" class="modal-screen hidden">
+        <div class="modal-card">
+          <h2>PAUSED</h2>
+          <div class="quality-row">
+            <span>Graphics Quality:</span>
+            <button class="q-btn" data-q="low">Low</button>
+            <button class="q-btn" data-q="medium">Medium</button>
+            <button class="q-btn" data-q="high">High</button>
+          </div>
+          <div class="settings-row">
+            <label>
+              Look Sensitivity
+              <input id="sens-slider" type="range" min="0.4" max="2.5" step="0.1" value="1.0" />
+            </label>
+          </div>
+          <div class="controls-summary compact">
+            <div><strong>Rule 1:</strong> Never step into the glowing broken-floor portal holes.</div>
+            <div><strong>Rule 2:</strong> Never let Smiley see you enter a hiding spot.</div>
+            <div><strong>Rule 3:</strong> When you hear <em>"Open your eyes"</em>, hold Close Eyes and stay still.</div>
+            <div><strong>Rule 4:</strong> Push orange Clinic barriers behind you to trip him during a chase.</div>
+          </div>
+          <div class="title-actions">
+            <button id="btn-resume" class="primary-btn">RESUME</button>
+            <button id="btn-restart-pause" class="secondary-btn">RESTART</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Ending / Game Over Modal -->
+      <div id="end-screen" class="modal-screen hidden">
+        <div class="modal-card">
+          <div class="title-eyebrow" id="end-eyebrow">NIGHTMARE OVER</div>
+          <h2 id="end-title">YOU FELL</h2>
+          <p id="end-desc"></p>
+          <div class="end-stats" id="end-stats"></div>
+          <div class="title-actions">
+            <button id="btn-restart" class="primary-btn">PLAY AGAIN</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- WebGL Error Fallback -->
+      <div id="webgl-error" class="modal-screen hidden">
+        <div class="modal-card">
+          <h2>WebGL Unavailable</h2>
+          <p>This device or browser could not initialize a 3D WebGL context. Please enable hardware acceleration or try updating Android System WebView / your browser.</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      // Offline support for the iPhone Home Screen web app. Only on http(s);
+      // skipped for file:// (Electron) and capacitor:// / https://localhost app schemes.
+      (function () {
+        if (!("serviceWorker" in navigator)) return;
+        var proto = location.protocol;
+        if (proto !== "https:" && proto !== "http:") return;
+        var cap = window.Capacitor;
+        if (cap && (!cap.isNativePlatform || cap.isNativePlatform())) return;
+        window.addEventListener("load", function () {
+          navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(function () {});
+        });
+      })();
+    </script>
+  </body>
+</html>
