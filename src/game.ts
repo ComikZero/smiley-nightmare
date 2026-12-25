@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { SoundEngine } from "./audio";
+import { SoundEngine, type VoiceLine } from "./audio";
 import { HudManager } from "./hud";
 import { InputManager } from "./input";
 import { SmileyEntity } from "./smiley";
@@ -94,6 +94,15 @@ export class SmileyGame {
   private hideTauntTimer = 3.5;
   private eyesVoiceSpoken = false;
   private voiceSubtitleTimer = 0;
+  // Com's voice-line direction state
+  private prevSmileyState: string = "patrol";
+  private closeChaseMemory = 0; // seconds since Smiley was chasing within ~7 m
+  private chaseChuckleTimer = 2.4;
+  private spotVoiceCooldown = 0;
+  private hitVoiceCooldown = 0;
+  private escapeVoiceCooldown = 0;
+  private eyesVoiceCooldown = 0;
+  private pendingLine: { line: VoiceLine; reason: string; ttl: number; force: boolean } | null = null;
   private hidingBlend = 0;
   public voiceEvents: { reason: string; take: number; t: number }[] = [];
 
@@ -153,9 +162,15 @@ export class SmileyGame {
     this.audio = new SoundEngine();
     this.hud = new HudManager(this.textures.smileyDataUrl);
     this.audio.onVoiceStart = (info) => {
-      const lines = ["\"Open... your eyes.\"", "\"Open your eyes...\"", "\"Come on... open your eyes.\""];
-      this.hud.showVoiceSubtitle(lines[info.take - 1] ?? "\"Open your eyes...\"");
-      this.voiceSubtitleTimer = 3.4;
+      const lines: Record<string, string> = {
+        "open-your-eyes": '"Open... open your eyes."',
+        "where-are-you": '"Where are you?"',
+        "i-see-you": '"I see you."',
+        "little-brother": '"I\'m your little brother."',
+        "almost-got-you": '"I almost got you."',
+      };
+      this.hud.showVoiceSubtitle(lines[info.line] ?? null);
+      this.voiceSubtitleTimer = 3.6;
       this.voiceEvents.push({ reason: info.reason, take: info.take, t: this.totalTime });
     };
 
@@ -290,6 +305,15 @@ export class SmileyGame {
     this.hideTauntTimer = 3.5;
     this.eyesVoiceSpoken = false;
     this.wasCanSee = false;
+    this.prevSmileyState = "patrol";
+    this.closeChaseMemory = 0;
+    this.chaseChuckleTimer = 2.4;
+    this.spotVoiceCooldown = 0;
+    this.hitVoiceCooldown = 0;
+    this.escapeVoiceCooldown = 0;
+    this.eyesVoiceCooldown = 0;
+    this.pendingLine = null;
+    this.audio.stopVoice();
     this.hud.showVoiceSubtitle(null);
 
     if (this.thrownDumbbell) {
@@ -468,6 +492,8 @@ export class SmileyGame {
 
   private damagePlayer(amount: number, cause: "caught" | "ambush" | "eyes"): void {
     this.hp = Math.max(0, this.hp - amount);
+    // Survived his lunge: he almost got you.
+    if (cause === "caught" && this.hp > 0) this.speakEscape("survived-smiley-lunge");
     this.hud.flashDamage();
     this.audio.playThud(true);
     this.addShake(cause === "ambush" ? 0.16 : 0.09);
@@ -558,6 +584,7 @@ export class SmileyGame {
       this.smileyHits++;
       this.audio.playImpact(true);
       this.audio.playSmileyHurt();
+      this.speakOnHit("hit-by-melee");
       this.addShake(0.07);
       this.camPunch = 0.06;
       this.hitStop = 0.07;
@@ -600,6 +627,7 @@ export class SmileyGame {
           this.smileyHits++;
           this.audio.playImpact(true);
           this.audio.playSmileyHurt();
+          this.speakOnHit("hit-by-thrown-dumbbell");
           this.addShake(0.07);
           const def = WEAPONS.dumbbell;
           const defeated = this.smiley.takeDamage(def.damage, def.stagger, this.playerPos);
@@ -681,10 +709,8 @@ export class SmileyGame {
         this.eyesEventTimer = 3.0;
         this.hud.setWhisper(null);
         // Eyes closed, Smiley close by: he coaxes you to look.
-        if (!this.eyesVoiceSpoken) {
-          this.eyesVoiceSpoken = true;
-          this.speakOpenYourEyes("eyes-closed-during-event", 1);
-        }
+        // The close-eyes edge in updateVoiceTriggers speaks "Open... open your eyes."
+        this.eyesVoiceSpoken = true;
       } else if (this.eyesEventTimer <= 0) {
         this.eyesEventPhase = "idle";
         this.eyesEventCooldown = 28;
@@ -778,7 +804,7 @@ export class SmileyGame {
         this.hud.triggerAmbushOverlay("HE SAW YOU HIDE!", 1100);
         this.addShake(0.18);
         this.smiley.triggerLunge();
-        this.speakOpenYourEyes("ambush-saw-you-hide", 0.6);
+        this.speakLine("i-see-you", "ambush-saw-you-hide", { force: true });
         const spot = this.activeHidingSpot;
         this.activeHidingSpot = null;
         this.hud.setHiding(false);
@@ -907,6 +933,12 @@ export class SmileyGame {
               this.barriersPushed++;
               this.audio.playBarrierCrash();
               this.addShake(0.05);
+              {
+                const bd = Math.hypot(this.smiley.pos.x - this.playerPos.x, this.smiley.pos.z - this.playerPos.z);
+                if (this.smiley.state === "chase" || this.closeChaseMemory > 0 || bd < 9) {
+                  this.speakEscape("barrier-knocked-over-to-block-him");
+                }
+              }
               this.hud.toast("Barrier knocked down! Another orange barrier warped down the hall...");
             },
           });
@@ -930,6 +962,7 @@ export class SmileyGame {
               this.hideTauntTimer = 2.2 + Math.random() * 1.5;
               if (this.lastSmileyCanSee && this.smiley.state !== "defeated") {
                 this.spottedAmbushTimer = 0.85;
+                this.speakLine("i-see-you", "spotted-entering-hiding", { force: true });
               } else {
                 this.hud.toast("Hidden. Stay quiet until he passes.");
               }
@@ -987,6 +1020,9 @@ export class SmileyGame {
       () => {
         this.audio.playBarrierCrash();
         this.hud.toast("Smiley tripped over the fallen orange barrier!");
+        if (this.closeChaseMemory > 0 || this.prevSmileyState === "chase") {
+          this.speakEscape("smiley-tripped-barrier-after-chase");
+        }
       }
     );
     this.lastSmileyCanSee = sRes.canSeePlayer;
@@ -1085,43 +1121,134 @@ export class SmileyGame {
     return (dx / len) * rightX + (dz / len) * rightZ;
   }
 
-  private speakOpenYourEyes(reason: string, chance: number): boolean {
-    if (this.smiley.state === "defeated") return false;
-    if (Math.random() > chance) return false;
-    const dist = Math.hypot(this.smiley.pos.x - this.playerPos.x, this.smiley.pos.z - this.playerPos.z);
-    return (
-      this.audio.playOpenYourEyes({ distance: dist, pan: this.smileyPan(), reason }) > 0
-    );
+  private smileyDist(): number {
+    return Math.hypot(this.smiley.pos.x - this.playerPos.x, this.smiley.pos.z - this.playerPos.z);
+  }
+
+  /**
+   * Speak one of Com's lines. If another line is still playing, remember it briefly
+   * (pending) so the moment isn't lost, and play it as soon as the voice is free.
+   */
+  private speakLine(line: VoiceLine, reason: string, opts?: { force?: boolean; chance?: number }): boolean {
+    if (this.smiley.state === "defeated" && line !== "little-brother") return false;
+    if (opts?.chance !== undefined && Math.random() > opts.chance) return false;
+    const force = Boolean(opts?.force);
+    const ok = this.audio.playVoiceLine(line, {
+      distance: this.smileyDist(),
+      pan: this.smileyPan(),
+      reason,
+      force,
+    });
+    if (!ok && !force) this.pendingLine = { line, reason, ttl: 4.0, force };
+    return ok;
+  }
+
+  private speakOnHit(reason: string): void {
+    if (this.hitVoiceCooldown > 0) return;
+    // Hitting him: "I'm your little brother." (heard even if the hit defeats him)
+    const ok = this.audio.playVoiceLine("little-brother", {
+      distance: this.smileyDist(),
+      pan: this.smileyPan(),
+      reason,
+      force: true,
+    });
+    if (ok) this.hitVoiceCooldown = 6.5;
+  }
+
+  private speakEscape(reason: string): void {
+    if (this.escapeVoiceCooldown > 0 || this.smiley.state === "defeated") return;
+    if (this.speakLine("almost-got-you", reason)) this.escapeVoiceCooldown = 9;
+    else this.pendingLine = { line: "almost-got-you", reason, ttl: 3.5, force: false };
   }
 
   private updateVoiceTriggers(dt: number, closeEyes: boolean, smileyDist: number, canSee: boolean): void {
-    const alive = this.smiley.state !== "defeated";
+    const state = this.smiley.state;
+    const alive = state !== "defeated";
+    this.spotVoiceCooldown = Math.max(0, this.spotVoiceCooldown - dt);
+    this.hitVoiceCooldown = Math.max(0, this.hitVoiceCooldown - dt);
+    this.escapeVoiceCooldown = Math.max(0, this.escapeVoiceCooldown - dt);
+    this.eyesVoiceCooldown = Math.max(0, this.eyesVoiceCooldown - dt);
 
-    // 1. Player closes their eyes while Smiley is close / stalking nearby.
-    if (closeEyes && !this.wasCloseEyes && alive && !this.activeHidingSpot && smileyDist < 14) {
-      this.speakOpenYourEyes("eyes-closed-smiley-near", 1);
+    // Pending line: retry once the current line has finished.
+    if (this.pendingLine) {
+      this.pendingLine.ttl -= dt;
+      if (this.pendingLine.ttl <= 0 || !alive) {
+        this.pendingLine = null;
+      } else if (!this.audio.isVoicePlaying()) {
+        const p = this.pendingLine;
+        const ok = this.audio.playVoiceLine(p.line, {
+          distance: smileyDist,
+          pan: this.smileyPan(),
+          reason: p.reason,
+        });
+        if (ok) {
+          if (p.line === "almost-got-you") this.escapeVoiceCooldown = 9;
+          if (p.line === "open-your-eyes") this.eyesVoiceCooldown = 6;
+          if (p.line === "i-see-you") this.spotVoiceCooldown = 8;
+          this.pendingLine = null;
+        }
+      }
+    }
+
+    // 4. The player actually closes their eyes -> "Open... open your eyes."
+    //    (whether or not Smiley is nearby; cooldown stops tap-spam)
+    if (closeEyes && !this.wasCloseEyes && alive) {
+      if (this.eyesVoiceCooldown <= 0) {
+        if (this.speakLine("open-your-eyes", this.eyesEventPhase !== "idle" ? "eyes-closed-during-event" : "eyes-closed")) {
+          this.eyesVoiceCooldown = 6;
+          this.eyesVoiceSpoken = true;
+        }
+      }
     }
     this.wasCloseEyes = closeEyes;
 
-    // 2. Smiley prowls near the player's hiding spot, taunting them to look / come out.
+    // 3. Hiding while Smiley searches nearby -> "Where are you?" every ~8-12 s.
     if (this.activeHidingSpot && alive) {
-      if (smileyDist < 8.5) {
+      if (smileyDist <= 10 && this.spottedAmbushTimer <= 0) {
         this.hideTauntTimer -= dt;
         if (this.hideTauntTimer <= 0) {
-          if (this.speakOpenYourEyes("hiding-smiley-prowling", 1)) {
-            this.hideTauntTimer = 7 + Math.random() * 3;
+          if (this.speakLine("where-are-you", "hiding-smiley-searching")) {
+            this.hideTauntTimer = 8 + Math.random() * 4;
           } else {
             this.hideTauntTimer = 1.0;
+            if (this.pendingLine?.line === "where-are-you") this.pendingLine = null;
           }
         }
       }
     }
 
-    // 3. Occasionally when Smiley spots the player.
+    // 1. Smiley spots the player -> "I see you."
     if (canSee && !this.wasCanSee && alive && !this.activeHidingSpot) {
-      this.speakOpenYourEyes("smiley-spotted-player", 0.35);
+      if (this.spotVoiceCooldown <= 0) {
+        this.speakLine("i-see-you", "smiley-spotted-player");
+        this.spotVoiceCooldown = 8;
+      }
     }
     this.wasCanSee = canSee;
+
+    // 5. Breaking away from a close chase -> "I almost got you."
+    if (state === "chase" && smileyDist < 7) this.closeChaseMemory = 3.0;
+    else this.closeChaseMemory = Math.max(0, this.closeChaseMemory - dt);
+    if (this.prevSmileyState === "chase" && (state === "search" || state === "patrol") && alive && !this.activeHidingSpot) {
+      if (this.closeChaseMemory > 0 && smileyDist < 14) this.speakEscape("broke-line-of-sight-after-close-chase");
+    }
+
+    // Chase: no roar. He stays quiet, only letting a suppressed chuckle slip every ~3.2-5.5 s.
+    if (state === "chase" && alive && !this.activeHidingSpot) {
+      this.chaseChuckleTimer -= dt;
+      if (this.chaseChuckleTimer <= 0) {
+        if (!this.audio.isVoicePlaying() && this.audio.playChaseChuckle({ distance: smileyDist, pan: this.smileyPan() })) {
+          this.voiceEvents.push({ reason: "chase-suppressed-chuckle", take: 6, t: this.totalTime });
+          this.chaseChuckleTimer = 3.2 + Math.random() * 2.3;
+        } else {
+          this.chaseChuckleTimer = 0.6;
+        }
+      }
+    } else if (state !== "chase") {
+      this.chaseChuckleTimer = Math.min(this.chaseChuckleTimer, 1.2 + Math.random() * 1.2);
+    }
+
+    this.prevSmileyState = state;
   }
 
   /** First-person hand / weapon animation: breathing sway, bob, equip, swing, throw. */

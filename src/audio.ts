@@ -1,12 +1,18 @@
-// Procedural Web Audio API soundscape + Smiley's recorded "Open your eyes" voice clips.
-export const VOICE_CLIPS = [
-  "./audio/open-your-eyes-1.mp3",
-  "./audio/open-your-eyes-2.mp3",
-  "./audio/open-your-eyes-3.mp3",
-];
+// Procedural Web Audio API soundscape + Com's recorded Smiley voice lines (ElevenLabs + Smiley FX).
+export const VOICE_LINES = {
+  "open-your-eyes": "./audio/smiley-open-your-eyes.mp3", // "Open... open your eyes."
+  "where-are-you": "./audio/smiley-where-are-you.mp3", // "Where are you?"
+  "i-see-you": "./audio/smiley-i-see-you.mp3", // "I see you."
+  "little-brother": "./audio/smiley-little-brother.mp3", // "I'm your little brother."
+  "almost-got-you": "./audio/smiley-almost-got-you.mp3", // "I almost got you."
+  "chase-chuckle": "./audio/smiley-chase-chuckle.mp3", // quiet suppressed chuckle while chasing
+} as const;
+export type VoiceLine = keyof typeof VOICE_LINES;
+const VOICE_KEYS = Object.keys(VOICE_LINES) as VoiceLine[];
 
 export interface VoicePlayInfo {
-  take: number; // 1..3
+  line: VoiceLine;
+  take: number; // index of the line (1..6), kept for debug logs
   reason: string;
   pan: number;
   gain: number;
@@ -26,14 +32,14 @@ export class SoundEngine {
   private noiseBuf: AudioBuffer | null = null;
 
   // Voice
-  private voiceBuffers: (AudioBuffer | null)[] = [null, null, null];
-  private voiceElements: (HTMLAudioElement | null)[] = [null, null, null];
+  private voiceBuffers = new Map<VoiceLine, AudioBuffer>();
+  private voiceElements = new Map<VoiceLine, HTMLAudioElement>();
   private voiceLoading = false;
   private voiceLoaded = false;
-  private lastTake = -1;
-  private voiceBusyUntil = 0; // ctx time
+  private voiceBusyUntil = 0; // ctx time: a full spoken line is playing until then
   private voiceCooldownUntil = 0; // ctx time
-  private currentVoice: { stop: () => void } | null = null;
+  private chuckleBusyUntil = 0; // ctx time
+  private currentVoice: { stop: () => void; chuckle: boolean } | null = null;
   public voiceLog: VoicePlayInfo[] = [];
   public onVoiceStart: ((info: VoicePlayInfo) => void) | null = null;
 
@@ -77,7 +83,7 @@ export class SoundEngine {
       this.ctx.resume().catch(() => {});
     }
     // iOS: playing a (silent) media element inside the gesture unlocks HTMLAudio fallback too.
-    for (const el of this.voiceElements) {
+    for (const el of this.voiceElements.values()) {
       if (el && !el.dataset.primed) {
         el.dataset.primed = "1";
         const v = el.volume;
@@ -98,21 +104,21 @@ export class SoundEngine {
     if (this.voiceLoading || this.voiceLoaded) return;
     this.voiceLoading = true;
     // Prepare HTMLAudio fallbacks up front (also used for priming on iOS).
-    VOICE_CLIPS.forEach((url, i) => {
+    for (const key of VOICE_KEYS) {
       try {
-        const el = new Audio(url);
+        const el = new Audio(VOICE_LINES[key]);
         el.preload = "auto";
-        this.voiceElements[i] = el;
+        this.voiceElements.set(key, el);
       } catch {
-        this.voiceElements[i] = null;
+        /* ignore */
       }
-    });
+    }
     const ctx = this.ctx;
     if (!ctx) return;
     Promise.all(
-      VOICE_CLIPS.map(async (url, i) => {
+      VOICE_KEYS.map(async (key) => {
         try {
-          const res = await fetch(url);
+          const res = await fetch(VOICE_LINES[key]);
           if (!res.ok) throw new Error("HTTP " + res.status);
           const data = await res.arrayBuffer();
           const buf = await new Promise<AudioBuffer>((resolve, reject) => {
@@ -120,9 +126,9 @@ export class SoundEngine {
             const p = ctx.decodeAudioData(data, resolve, reject);
             if (p && typeof (p as Promise<AudioBuffer>).then === "function") (p as Promise<AudioBuffer>).then(resolve, reject);
           });
-          this.voiceBuffers[i] = buf;
+          this.voiceBuffers.set(key, buf);
         } catch {
-          this.voiceBuffers[i] = null;
+          /* missing clip: line simply stays silent */
         }
       })
     ).then(() => {
@@ -132,7 +138,11 @@ export class SoundEngine {
   }
 
   public voicesReady(): boolean {
-    return this.voiceBuffers.some((b) => b) || this.voiceElements.some((e) => e);
+    return this.voiceBuffers.size > 0 || this.voiceElements.size > 0;
+  }
+
+  public voiceLoadedCount(): number {
+    return this.voiceBuffers.size;
   }
 
   public isMuted(): boolean {
@@ -159,35 +169,30 @@ export class SoundEngine {
     }
   }
 
-  /**
-   * Play one of Smiley's "Open your eyes" takes.
-   * - never repeats the same take twice in a row
-   * - never overlaps another take; honours a cooldown after the previous line
-   * - distance gain + stereo pan from Smiley's direction relative to the player's view
-   * Returns the take number (1..3) if it started, otherwise 0.
-   */
-  public playOpenYourEyes(opts: { distance: number; pan: number; reason: string; force?: boolean }): number {
-    const now = this.ctx ? this.ctx.currentTime : performance.now() / 1000;
-    if (!opts.force && (now < this.voiceBusyUntil || now < this.voiceCooldownUntil)) return 0;
+  private now(): number {
+    return this.ctx ? this.ctx.currentTime : performance.now() / 1000;
+  }
 
-    const candidates = [0, 1, 2].filter((i) => i !== this.lastTake);
-    const pick = candidates[Math.floor(Math.random() * candidates.length)];
-    this.lastTake = pick;
+  /** True while one of Smiley's full spoken lines is audible. */
+  public isVoicePlaying(): boolean {
+    return this.now() < this.voiceBusyUntil;
+  }
 
-    const dist = Math.max(0, opts.distance);
-    const gain = Math.max(0.28, Math.min(1, 1.05 - dist / 16));
-    const pan = Math.max(-1, Math.min(1, opts.pan)) * 0.8;
-
-    let duration = 3.0;
+  private startClip(
+    key: VoiceLine,
+    gain: number,
+    pan: number,
+    chuckle: boolean
+  ): { duration: number; engine: VoicePlayInfo["engine"] } {
+    let duration = chuckle ? 1.7 : 3.5;
     let engine: VoicePlayInfo["engine"] = "none";
     this.stopVoice();
-
-    const buf = this.voiceBuffers[pick];
+    const buf = this.voiceBuffers.get(key);
     if (this.ctx && this.master && buf) {
       const src = this.ctx.createBufferSource();
       src.buffer = buf;
       const g = this.ctx.createGain();
-      g.gain.value = this.muted ? 0 : gain * 1.35;
+      g.gain.value = this.muted ? 0 : gain;
       let tail: AudioNode = g;
       src.connect(g);
       if (typeof this.ctx.createStereoPanner === "function") {
@@ -200,12 +205,13 @@ export class SoundEngine {
       src.start();
       duration = buf.duration;
       engine = "buffer";
-      this.currentVoice = { stop: () => src.stop() };
+      const handle = { stop: () => src.stop(), chuckle };
+      this.currentVoice = handle;
       src.onended = () => {
-        if (this.currentVoice && engine === "buffer") this.currentVoice = null;
+        if (this.currentVoice === handle) this.currentVoice = null;
       };
     } else {
-      const el = this.voiceElements[pick];
+      const el = this.voiceElements.get(key);
       if (el) {
         try {
           el.pause();
@@ -215,19 +221,85 @@ export class SoundEngine {
         }
         el.volume = this.muted ? 0 : Math.min(1, gain);
         el.play().catch(() => {});
-        duration = isFinite(el.duration) && el.duration > 0 ? el.duration : 3.0;
+        duration = isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
         engine = "element";
-        this.currentVoice = { stop: () => el.pause() };
+        this.currentVoice = { stop: () => el.pause(), chuckle };
       }
     }
+    return { duration, engine };
+  }
 
+  /**
+   * Play one of Com's recorded Smiley lines.
+   * - never overlaps another line; honours a cooldown after the previous line
+   * - cuts off a quiet chase chuckle so the words are always clear
+   * - distance gain + stereo pan from Smiley's direction relative to the player's view
+   * Returns true if the line started.
+   */
+  public playVoiceLine(
+    line: VoiceLine,
+    opts: { distance: number; pan: number; reason: string; force?: boolean; cooldown?: number }
+  ): boolean {
+    const now = this.now();
+    if (!opts.force && (now < this.voiceBusyUntil || now < this.voiceCooldownUntil)) return false;
+    if (!this.voiceBuffers.has(line) && !this.voiceElements.has(line)) return false;
+
+    const dist = Math.max(0, opts.distance);
+    const gain = Math.max(0.28, Math.min(1, 1.05 - dist / 16));
+    const pan = Math.max(-1, Math.min(1, opts.pan)) * 0.8;
+
+    const { duration, engine } = this.startClip(line, gain * 1.35, pan, false);
+    if (engine === "none") return false;
+    this.chuckleBusyUntil = 0;
     this.voiceBusyUntil = now + duration + 0.15;
-    this.voiceCooldownUntil = now + duration + 3.2;
-    const info: VoicePlayInfo = { take: pick + 1, reason: opts.reason, pan: +pan.toFixed(2), gain: +gain.toFixed(2), engine };
+    this.voiceCooldownUntil = now + duration + (opts.cooldown ?? 3.2);
+    const info: VoicePlayInfo = {
+      line,
+      take: VOICE_KEYS.indexOf(line) + 1,
+      reason: opts.reason,
+      pan: +pan.toFixed(2),
+      gain: +gain.toFixed(2),
+      engine,
+    };
     this.voiceLog.push(info);
-    if (this.voiceLog.length > 50) this.voiceLog.shift();
+    if (this.voiceLog.length > 80) this.voiceLog.shift();
     this.onVoiceStart?.(info);
-    return pick + 1;
+    return true;
+  }
+
+  /** Back-compat helper: Smiley's "Open... open your eyes." */
+  public playOpenYourEyes(opts: { distance: number; pan: number; reason: string; force?: boolean }): number {
+    return this.playVoiceLine("open-your-eyes", opts) ? 1 : 0;
+  }
+
+  /**
+   * Quiet suppressed chuckle that slips out while Smiley chases.
+   * Never plays over (or right after) a spoken line; distance-attenuated and panned toward him.
+   */
+  public playChaseChuckle(opts: { distance: number; pan: number; reason?: string }): boolean {
+    const now = this.now();
+    if (now < this.voiceBusyUntil || now < this.chuckleBusyUntil) return false;
+    if (this.muted) return false;
+    const key: VoiceLine = "chase-chuckle";
+    if (!this.voiceBuffers.has(key) && !this.voiceElements.has(key)) return false;
+    const dist = Math.max(0, opts.distance);
+    // Quiet even up close; fades with distance but stays audible as he closes in.
+    const gain = Math.max(0.12, Math.min(0.62, 0.66 - dist / 30));
+    const pan = Math.max(-1, Math.min(1, opts.pan)) * 0.85;
+    const { duration, engine } = this.startClip(key, gain, pan, true);
+    if (engine === "none") return false;
+    this.chuckleBusyUntil = now + duration + 0.2;
+    const info: VoicePlayInfo = {
+      line: key,
+      take: VOICE_KEYS.indexOf(key) + 1,
+      reason: opts.reason ?? "chase-chuckle",
+      pan: +pan.toFixed(2),
+      gain: +gain.toFixed(2),
+      engine,
+    };
+    this.voiceLog.push(info);
+    if (this.voiceLog.length > 80) this.voiceLog.shift();
+    return true;
   }
 
   public updateAmbience(
@@ -490,37 +562,25 @@ export class SoundEngine {
     this.noise(0.05, "highpass", 2800, 0.7, 0.1);
   }
 
+  /** Hit flinch: a short, breathy stifled huff (no monster roar / growl). */
   public playSmileyHurt(): void {
     if (!this.ready() || !this.ctx || !this.master) return;
     const now = this.ctx.currentTime;
-    // snarling hiss: descending growl + breathy noise
+    // breathy exhale through the nose, dropping slightly
+    this.noise(0.32, "bandpass", 1100, 1.1, 0.11, 0, 0.015, 520);
+    // tiny caught "hm" in the throat, quiet and low
     const osc = this.ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.setValueAtTime(210, now);
-    osc.frequency.exponentialRampToValueAtTime(70, now + 0.55);
-    const lfo = this.ctx.createOscillator();
-    lfo.frequency.value = 27;
-    const lfoGain = this.ctx.createGain();
-    lfoGain.gain.value = 35;
-    lfo.connect(lfoGain);
-    lfoGain.connect(osc.frequency);
-    const f = this.ctx.createBiquadFilter();
-    f.type = "bandpass";
-    f.frequency.setValueAtTime(900, now);
-    f.frequency.exponentialRampToValueAtTime(380, now + 0.55);
-    f.Q.value = 3;
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(128, now);
+    osc.frequency.exponentialRampToValueAtTime(96, now + 0.22);
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.0001, now);
-    g.gain.exponentialRampToValueAtTime(0.22, now + 0.04);
-    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.6);
-    osc.connect(f);
-    f.connect(g);
+    g.gain.exponentialRampToValueAtTime(0.07, now + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+    osc.connect(g);
     g.connect(this.master);
     osc.start(now);
-    lfo.start(now);
-    osc.stop(now + 0.62);
-    lfo.stop(now + 0.62);
-    this.noise(0.5, "highpass", 3000, 0.6, 0.12, 0.05, 0.05, 6000);
+    osc.stop(now + 0.28);
   }
 
   public playThrow(): void {
@@ -593,8 +653,7 @@ export class SoundEngine {
       this.tone("sawtooth", f * 1.06, f, 1.3, 0.11 - i * 0.012, 0, 0.006);
     });
     this.tone("sine", 90, 28, 1.1, 0.5, 0, 0.005);
-    this.noise(0.5, "highpass", 1800, 0.5, 0.3, 0, 0.004);
-    this.playAmbushScreech();
+    this.noise(0.5, "highpass", 1800, 0.5, 0.22, 0, 0.004);
   }
 
   public playFallWhoosh(): void {
